@@ -1,0 +1,32 @@
+# Register gateway-authz in Istio meshConfig.extensionProviders:
+#   extensionProviders:
+#     - name: gateway-authz
+#       envoyExtAuthzHttp:
+#         service: gateway-authz.gateway-system.svc.cluster.local
+#         port: 8080
+#         includeRequestHeadersInCheck:
+#           - authorization
+#           - x-api-key
+#         headersToUpstreamOnAllow:
+#           - x-auth-user
+#           - x-auth-key-id
+#           - x-auth-namespace
+#           - x-auth-route
+#         headersToDownstreamOnDeny:
+#           - www-authenticate
+#           - content-type
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: shared-gateway-authz
+  namespace: gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: shared
+  action: CUSTOM
+  provider:
+    name: gateway-authz
+  rules:
+    - {}
