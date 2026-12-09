@@ -15,10 +15,11 @@ spec:
         name: gateway-authz
         port: 8080
       http:
+        addRequestHeaders:
+          x-forwarded-host: request.host
         allowedRequestHeaders:
           - authorization
           - x-api-key
-          - x-forwarded-host
         allowedResponseHeaders:
           - x-auth-user
           - x-auth-key-id
