@@ -14,10 +14,10 @@ spec:
       cache:
         key:
           - request.host
-          - request.headers["authorization"]
-          - request.headers["x-api-key"]
+          - '"authorization" in request.headers ? request.headers["authorization"] : ""'
+          - '"x-api-key" in request.headers ? request.headers["x-api-key"] : ""'
         maxEntries: 4096
-        ttl: 30s
+        ttl: 60s
       backendRef:
         name: gateway-authz
         port: 8080
