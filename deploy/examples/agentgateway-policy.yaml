@@ -14,6 +14,7 @@ spec:
       cache:
         key:
           - request.host
+          - source.address
           - '"authorization" in request.headers ? request.headers["authorization"] : ""'
           - '"x-api-key" in request.headers ? request.headers["x-api-key"] : ""'
         maxEntries: 4096
@@ -23,6 +24,7 @@ spec:
         port: 8080
       http:
         addRequestHeaders:
+          x-client-ip: source.address
           x-forwarded-host: request.host
         allowedRequestHeaders:
           - authorization

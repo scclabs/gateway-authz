@@ -12,6 +12,9 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["httproutes", "grpcroutes"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["auth.scclabs.dev"]
+    resources: ["httpaccesspolicies"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
@@ -53,7 +56,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: gateway-authz
-          image: ghcr.io/scclabs/gateway-authz:0.1.0
+          image: ghcr.io/scclabs/gateway-authz:0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --listen=:8080

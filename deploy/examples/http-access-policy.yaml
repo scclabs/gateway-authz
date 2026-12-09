@@ -1,0 +1,20 @@
+apiVersion: auth.scclabs.dev/v1alpha1
+kind: HTTPAccessPolicy
+metadata:
+  name: office-only
+  namespace: default
+spec:
+  mode: AllowList
+  disabled: false
+  # Empty targetRouteNames and targetServiceNames applies to all routes in this namespace.
+  targetRouteNames: []
+  targetServiceNames: []
+  allowedCIDRs:
+    - cidr: "203.0.113.0/24"
+      comment: "office egress"
+    - cidr: "198.51.100.10/32"
+      comment: "temporary debug access"
+      expiresAt: "2026-12-31T23:59:59Z"
+  deniedCIDRs:
+    - cidr: "203.0.113.99/32"
+      comment: "blocked host"
