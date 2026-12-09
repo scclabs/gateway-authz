@@ -15,5 +15,5 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /
 COPY --from=builder /workspace/gateway-authz /gateway-authz
 USER 65532:65532
-EXPOSE 8080 8081
+EXPOSE 8080 8081 9001
 ENTRYPOINT ["/gateway-authz"]

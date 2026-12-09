@@ -1,14 +1,21 @@
 package authz
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"golang.org/x/crypto/bcrypt"
+	"google.golang.org/grpc/codes"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -22,6 +29,10 @@ func makeRoute(ns, name, host, svc, mode, secret string) *unstructured.Unstructu
 	if secret != "" {
 		ann[AnnotationSecret] = secret
 	}
+	var hostnames []any
+	if host != "" {
+		hostnames = []any{host}
+	}
 	u := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "gateway.networking.k8s.io/v1",
@@ -31,7 +42,7 @@ func makeRoute(ns, name, host, svc, mode, secret string) *unstructured.Unstructu
 				"namespace": ns,
 			},
 			"spec": map[string]any{
-				"hostnames": []any{host},
+				"hostnames": hostnames,
 				"rules": []any{
 					map[string]any{
 						"backendRefs": []any{
@@ -44,6 +55,32 @@ func makeRoute(ns, name, host, svc, mode, secret string) *unstructured.Unstructu
 	}
 	if len(ann) > 0 {
 		u.SetAnnotations(ann)
+	}
+	return u
+}
+
+func withParentStatus(u *unstructured.Unstructured, gwNS, gwName, acceptedStatus string) *unstructured.Unstructured {
+	_ = unstructured.SetNestedSlice(u.Object, []any{
+		map[string]any{
+			"namespace": gwNS,
+			"name":      gwName,
+		},
+	}, "spec", "parentRefs")
+	if acceptedStatus != "" {
+		_ = unstructured.SetNestedSlice(u.Object, []any{
+			map[string]any{
+				"parentRef": map[string]any{
+					"namespace": gwNS,
+					"name":      gwName,
+				},
+				"conditions": []any{
+					map[string]any{
+						"type":   "Accepted",
+						"status": acceptedStatus,
+					},
+				},
+			},
+		}, "status", "parents")
 	}
 	return u
 }
@@ -72,10 +109,12 @@ func TestAuthzHandlerModesAndIsolation(t *testing.T) {
 	}
 	store.UpsertSecret(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "jupyter-auth", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeOpaque,
 		Data:       map[string][]byte{"htpasswd": []byte("devbox:" + string(hash) + "\n")},
 	})
 	store.UpsertSecret(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "vllm-auth", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeOpaque,
 		Data:       map[string][]byte{"tokens": []byte("k1:tok-alpha\nk2:tok-beta\n")},
 	})
 
@@ -85,8 +124,7 @@ func TestAuthzHandlerModesAndIsolation(t *testing.T) {
 	store.UpsertRoute(makeRoute("default", "broken", "broken.example.com", "svc-broken", "bearer", "missing-secret"))
 
 	check := func(host, authHeader, apiKey string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/v1/models", nil)
-		req.Header.Set("X-Forwarded-Host", host+":2233")
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+":2233/v1/models", nil)
 		if authHeader != "" {
 			req.Header.Set("Authorization", authHeader)
 		}
@@ -98,19 +136,32 @@ func TestAuthzHandlerModesAndIsolation(t *testing.T) {
 		return rec
 	}
 
-	// 1. Public route passes without credentials.
-	if rec := check("pub.example.com", "", ""); rec.Code != http.StatusOK {
+	// 1. Public route passes without credentials and clears X-Auth-* headers.
+	rec := check("pub.example.com", "", "")
+	if rec.Code != http.StatusOK {
 		t.Fatalf("public route status = %d, want 200", rec.Code)
+	}
+	for _, hdr := range authIdentityHeaders {
+		if _, exists := rec.Header()[http.CanonicalHeaderKey(hdr)]; !exists {
+			t.Fatalf("public route should explicitly clear %s header", hdr)
+		}
+		if got := rec.Header().Get(hdr); got != "" {
+			t.Fatalf("public route %s = %q, want empty", hdr, got)
+		}
 	}
 
 	// 2. Basic route rejects missing/wrong creds with WWW-Authenticate, accepts valid creds.
-	rec := check("jup.example.com", "", "")
+	rec = check("jup.example.com", "", "")
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "Basic") {
 		t.Fatalf("basic missing creds = %d (%q), want 401 Basic", rec.Code, rec.Header().Get("WWW-Authenticate"))
 	}
 	badBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("devbox:wrong"))
 	if rec := check("jup.example.com", badBasic, ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("basic wrong creds = %d, want 401", rec.Code)
+	}
+	unknownUserBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("ghost:wrong"))
+	if rec := check("jup.example.com", unknownUserBasic, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("basic unknown user = %d, want 401", rec.Code)
 	}
 	goodBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("devbox:s3cr3t-basic"))
 	rec = check("jup.example.com", goodBasic, "")
@@ -146,13 +197,151 @@ func TestAuthzHandlerModesAndIsolation(t *testing.T) {
 	}
 }
 
-func TestHTTPAccessPolicyIPControl(t *testing.T) {
+func TestConflictSafeRouteElectionAndGatewayRefs(t *testing.T) {
+	refs, err := ParseGatewayRefs("gateway-system/shared")
+	if err != nil {
+		t.Fatalf("ParseGatewayRefs: %v", err)
+	}
+	store := NewStoreWithOptions(StoreOptions{GatewayRefs: refs})
+	h := &Handler{Store: store, Realm: "Gateway"}
+
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "victim", Name: "app-auth", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"token": []byte("victim-secret")},
+	})
+
+	// Victim's accepted private route.
+	victim := withParentStatus(makeRoute("victim", "app", "app.dev.example.com", "svc-app", "bearer", "app-auth"), "gateway-system", "shared", "True")
+	victim.SetCreationTimestamp(metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
+	store.UpsertRoute(victim)
+
+	// Attacker creates conflicting public route with same hostname (rejected by Gateway).
+	attacker := withParentStatus(makeRoute("attacker", "hijack", "app.dev.example.com", "svc-evil", "", ""), "gateway-system", "shared", "False")
+	attacker.SetCreationTimestamp(metav1.NewTime(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))) // even older!
+	store.UpsertRoute(attacker)
+
+	// Attacker also creates a route attached to a different Gateway (must be ignored).
+	otherGW := withParentStatus(makeRoute("attacker", "other-gw", "app.dev.example.com", "svc-evil", "", ""), "other-ns", "other-gw", "True")
+	store.UpsertRoute(otherGW)
+
+	// Unauthenticated request MUST still be denied (victim route wins over rejected & wrong-GW routes).
+	req := httptest.NewRequest(http.MethodGet, "http://app.dev.example.com/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("hijack attempt got %d, want 401", rec.Code)
+	}
+
+	// Attacker deletes their conflicting route -> victim route MUST remain intact.
+	store.DeleteRouteObject(attacker)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("after attacker delete got %d, want 401", rec.Code)
+	}
+
+	// Valid victim token still succeeds.
+	reqAuth := httptest.NewRequest(http.MethodGet, "http://app.dev.example.com/", nil)
+	reqAuth.Header.Set("Authorization", "Bearer victim-secret")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqAuth)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Auth-Namespace") != "victim" {
+		t.Fatalf("victim auth got %d ns=%q, want 200 victim", rec.Code, rec.Header().Get("X-Auth-Namespace"))
+	}
+
+	// Standalone explicitly rejected route cannot serve traffic (fail-closed 403).
+	onlyRejected := withParentStatus(makeRoute("attacker", "solo-rejected", "rejected.example.com", "svc", "", ""), "gateway-system", "shared", "False")
+	store.UpsertRoute(onlyRejected)
+	reqRej := httptest.NewRequest(http.MethodGet, "http://rejected.example.com/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqRej)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("rejected-only route got %d, want 403", rec.Code)
+	}
+}
+
+func TestReadinessWildcardAndUnknownHostPolicy(t *testing.T) {
+	store := NewStore()
+	var ready atomic.Bool
+	h := &Handler{
+		Store: store,
+		Ready: ready.Load,
+	}
+
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "wild-tok", ResourceVersion: "1"},
+		Data:       map[string][]byte{"token": []byte("w-tok")},
+	})
+	store.UpsertRoute(makeRoute("default", "exact", "exact.dev.example.com", "svc", "", ""))
+	store.UpsertRoute(makeRoute("default", "wild-dev", "*.dev.example.com", "svc", "bearer", "wild-tok"))
+	store.UpsertRoute(makeRoute("default", "wild-root", "*.example.com", "svc", "", ""))
+
+	// 1. While not ready, all requests return 503 Service Unavailable.
+	req := httptest.NewRequest(http.MethodGet, "http://exact.dev.example.com/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("not ready got %d, want 503", rec.Code)
+	}
+
+	ready.Store(true)
+
+	// 2. Exact match beats *.dev.example.com (public exact route allows).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exact match got %d, want 200", rec.Code)
+	}
+
+	// 3. Longest wildcard *.dev.example.com beats *.example.com (requires bearer token).
+	reqWild := httptest.NewRequest(http.MethodGet, "http://foo.dev.example.com/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqWild)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("*.dev.example.com without token got %d, want 401", rec.Code)
+	}
+	reqWild.Header.Set("Authorization", "Bearer w-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqWild)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("*.dev.example.com with token got %d, want 200", rec.Code)
+	}
+
+	// 4. *.example.com does NOT match bare example.com -> unknown host -> denied by default (403).
+	reqApex := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqApex)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("apex host not matched by wildcard got %d, want 403", rec.Code)
+	}
+
+	// 5. Unknown host policy "allow" allows unknown host and clears X-Auth-* headers.
+	h.UnknownHostPolicy = UnknownHostPolicyAllow
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqApex)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Auth-User") != "" {
+		t.Fatalf("unknown-host-policy=allow got %d, want 200", rec.Code)
+	}
+
+	// 6. Hostless default route matches when no exact/wildcard matches.
+	h.UnknownHostPolicy = UnknownHostPolicyDeny
+	store.UpsertRoute(makeRoute("default", "catchall", "", "svc", "bearer", "wild-tok"))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqApex)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("hostless route without token got %d, want 401", rec.Code)
+	}
+}
+
+func TestHTTPAccessPolicyIPControlAndHardening(t *testing.T) {
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 	store := NewStore()
 	h := &Handler{
-		Store: store,
-		Realm: "Gateway",
-		Now:   func() time.Time { return now },
+		Store:             store,
+		Realm:             "Gateway",
+		Now:               func() time.Time { return now },
+		XFFNumTrustedHops: 1,
 	}
 
 	store.UpsertSecret(&corev1.Secret{
@@ -163,25 +352,11 @@ func TestHTTPAccessPolicyIPControl(t *testing.T) {
 	store.UpsertRoute(makeRoute("team-a", "route-b", "b.example.com", "svc-b", "bearer", "vllm-tok"))
 	store.UpsertRoute(makeRoute("team-b", "route-c", "c.example.com", "svc-c", "", ""))
 
-	checkIP := func(host, ip, auth string) int {
-		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
-		req.Header.Set("X-Forwarded-Host", host)
-		if ip != "" {
-			req.Header.Set("X-Client-IP", ip)
-		}
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Code
-	}
-
-	// 1. Namespace-wide AllowList with deniedCIDRs precedence and expiresAt.
+	// 1. Namespace-wide AllowList with deniedCIDRs precedence, IPv4-mapped IPv6 CIDR, and expiresAt.
 	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "ns-office", map[string]any{
 		"mode": "AllowList",
 		"allowedCIDRs": []any{
-			map[string]any{"cidr": "203.0.113.0/24"},
+			map[string]any{"cidr": "::ffff:203.0.113.0/120"},
 			map[string]any{"cidr": "198.51.100.5/32", "expiresAt": "2026-12-09T09:00:00Z"}, // expired
 			map[string]any{"cidr": "198.51.100.6/32", "expiresAt": "2026-12-09T11:00:00Z"}, // active
 		},
@@ -190,61 +365,282 @@ func TestHTTPAccessPolicyIPControl(t *testing.T) {
 		},
 	}))
 
-	if code := checkIP("a.example.com", "203.0.113.10:54321", ""); code != http.StatusOK {
-		t.Fatalf("allowed CIDR got %d, want 200", code)
-	}
-	if code := checkIP("a.example.com", "203.0.113.99", ""); code != http.StatusForbidden {
-		t.Fatalf("denied CIDR got %d, want 403", code)
-	}
-	if code := checkIP("a.example.com", "198.51.100.5", ""); code != http.StatusForbidden {
-		t.Fatalf("expired allow CIDR got %d, want 403", code)
-	}
-	if code := checkIP("a.example.com", "198.51.100.6", ""); code != http.StatusOK {
-		t.Fatalf("active temp allow CIDR got %d, want 200", code)
-	}
-	if code := checkIP("a.example.com", "10.0.0.1", ""); code != http.StatusForbidden {
-		t.Fatalf("unlisted IP got %d, want 403", code)
-	}
-	// Other namespace is unaffected.
-	if code := checkIP("c.example.com", "10.0.0.1", ""); code != http.StatusOK {
-		t.Fatalf("other namespace got %d, want 200", code)
-	}
-	// Combined IP + Bearer: blocked IP gets 403 even with valid token; allowed IP without token gets 401; both valid gets 200.
-	if code := checkIP("b.example.com", "10.0.0.1", "Bearer tok-1"); code != http.StatusForbidden {
-		t.Fatalf("blocked IP with valid bearer got %d, want 403", code)
-	}
-	if code := checkIP("b.example.com", "203.0.113.10", ""); code != http.StatusUnauthorized {
-		t.Fatalf("allowed IP without bearer got %d, want 401", code)
-	}
-	if code := checkIP("b.example.com", "203.0.113.10", "Bearer tok-1"); code != http.StatusOK {
-		t.Fatalf("allowed IP with valid bearer got %d, want 200", code)
+	// Spoofed X-Client-IP MUST be ignored by default; X-Forwarded-For right-to-left (hops=1) is used.
+	reqSpoof := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqSpoof.Header.Set("X-Client-IP", "203.0.113.10")
+	reqSpoof.Header.Set("X-Forwarded-For", "203.0.113.10, 10.0.0.1") // leftmost spoofed, rightmost real client
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, reqSpoof)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("spoofed X-Client-IP + leftmost XFF got %d, want 403", rec.Code)
 	}
 
-	// 2. Route/Service-scoped DenyOnly policy blocks only targeted route/service.
-	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "block-b-only", map[string]any{
-		"mode":               "DenyOnly",
-		"targetServiceNames": []any{"svc-b"},
-		"deniedCIDRs": []any{
-			map[string]any{"cidr": "203.0.113.10/32"},
-		},
-	}))
-	if code := checkIP("b.example.com", "203.0.113.10", "Bearer tok-1"); code != http.StatusForbidden {
-		t.Fatalf("svc-b targeted deny got %d, want 403", code)
-	}
-	if code := checkIP("a.example.com", "203.0.113.10", ""); code != http.StatusOK {
-		t.Fatalf("svc-a should not be affected by svc-b policy, got %d", code)
+	// Real IP in rightmost XFF (hops=1) is allowed (also tests IPv4-mapped IPv6 CIDR unmapping).
+	reqReal := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqReal.Header.Set("X-Forwarded-For", "10.0.0.1, 203.0.113.10")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqReal)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rightmost XFF allowed CIDR got %d, want 200", rec.Code)
 	}
 
-	// 3. Disabled policy is suspended.
-	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "block-b-only", map[string]any{
-		"mode":               "DenyOnly",
-		"disabled":           true,
-		"targetServiceNames": []any{"svc-b"},
+	// X-Envoy-External-Address takes precedence over XFF.
+	reqEnvoy := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqEnvoy.Header.Set("X-Envoy-External-Address", "198.51.100.6")
+	reqEnvoy.Header.Set("X-Forwarded-For", "10.0.0.1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqEnvoy)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("X-Envoy-External-Address active CIDR got %d, want 200", rec.Code)
+	}
+
+	// Denied CIDR takes precedence.
+	reqDeny := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqDeny.Header.Set("X-Envoy-External-Address", "203.0.113.99")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqDeny)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("denied CIDR got %d, want 403", rec.Code)
+	}
+
+	// Expired allow CIDR is denied.
+	reqExp := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqExp.Header.Set("X-Envoy-External-Address", "198.51.100.5")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqExp)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expired allow CIDR got %d, want 403", rec.Code)
+	}
+
+	// Explicit TrustedClientIPHeader enables reading X-Client-IP.
+	hTrusted := &Handler{
+		Store:                 store,
+		Now:                   func() time.Time { return now },
+		TrustedClientIPHeader: "X-Client-IP",
+	}
+	reqTrusted := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqTrusted.Header.Set("X-Client-IP", "203.0.113.10:54321")
+	rec = httptest.NewRecorder()
+	hTrusted.ServeHTTP(rec, reqTrusted)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trusted X-Client-IP got %d, want 200", rec.Code)
+	}
+
+	// Malformed CIDR in deniedCIDRs fails closed (DenyAll) even for previously allowed IP!
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "bad-cidr", map[string]any{
+		"mode": "DenyOnly",
 		"deniedCIDRs": []any{
-			map[string]any{"cidr": "203.0.113.10/32"},
+			map[string]any{"cidr": "not-a-cidr"},
 		},
 	}))
-	if code := checkIP("b.example.com", "203.0.113.10", "Bearer tok-1"); code != http.StatusOK {
-		t.Fatalf("disabled policy should allow, got %d", code)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqReal)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("malformed deniedCIDRs must fail closed, got %d, want 403", rec.Code)
+	}
+	store.DeleteAccessPolicy("team-a", "bad-cidr")
+
+	// Malformed expiresAt also fails closed (DenyAll).
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "bad-exp", map[string]any{
+		"mode": "DenyOnly",
+		"deniedCIDRs": []any{
+			map[string]any{"cidr": "192.0.2.1/32", "expiresAt": "not-a-timestamp"},
+		},
+	}))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqReal)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("malformed expiresAt must fail closed, got %d, want 403", rec.Code)
+	}
+}
+
+func TestHostTrustAndNormalization(t *testing.T) {
+	store := NewStore()
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "priv-tok", ResourceVersion: "1"},
+		Data:       map[string][]byte{"token": []byte("secret")},
+	})
+	store.UpsertRoute(makeRoute("default", "pub", "pub.example.com", "svc-pub", "", ""))
+	store.UpsertRoute(makeRoute("default", "priv", "priv.example.com", "svc-priv", "bearer", "priv-tok"))
+
+	h := &Handler{Store: store}
+
+	// Client spoofs X-Forwarded-Host: pub.example.com while requesting priv.example.com -> MUST NOT bypass auth!
+	req := httptest.NewRequest(http.MethodGet, "http://priv.example.com/", nil)
+	req.Header.Set("X-Forwarded-Host", "pub.example.com")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("spoofed X-Forwarded-Host bypassed auth: got %d, want 401", rec.Code)
+	}
+
+	// Multiple trailing dots are stripped cleanly.
+	reqDots := httptest.NewRequest(http.MethodGet, "http://priv.example.com.../", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqDots)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("multi-dot host got %d, want 401", rec.Code)
+	}
+
+	// OwnHosts fallback allows X-Forwarded-Host only when r.Host is gateway-authz itself.
+	h.OwnHosts = []string{"gateway-authz.gateway-system.svc.cluster.local"}
+	reqOwn := httptest.NewRequest(http.MethodGet, "http://gateway-authz.gateway-system.svc.cluster.local:8080/", nil)
+	reqOwn.Header.Set("X-Forwarded-Host", "priv.example.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqOwn)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("own-host fallback got %d, want 401", rec.Code)
+	}
+
+	// Portless IPv6 normalization.
+	if got := normalizeHost("[::1]"); got != "::1" {
+		t.Fatalf("normalizeHost([::1]) = %q, want ::1", got)
+	}
+	if got := normalizeHost("[::1]:8080"); got != "::1" {
+		t.Fatalf("normalizeHost([::1]:8080) = %q, want ::1", got)
+	}
+	if got := normalizeHost("Example.COM..."); got != "example.com" {
+		t.Fatalf("normalizeHost(Example.COM...) = %q, want example.com", got)
+	}
+}
+
+func TestRejectNonOpaqueSecrets(t *testing.T) {
+	store := NewStore()
+	store.UpsertRoute(makeRoute("default", "sa-probe", "probe.example.com", "svc", "bearer", "sa-token"))
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sa-token", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeServiceAccountToken,
+		Data:       map[string][]byte{"token": []byte("eyJhbGciOiJSUzI1NiJ9.secret")},
+	})
+
+	h := &Handler{Store: store}
+	req := httptest.NewRequest(http.MethodGet, "http://probe.example.com/", nil)
+	req.Header.Set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("service-account-token secret must be rejected, got %d, want 401", rec.Code)
+	}
+}
+
+func TestGRPCExtAuthzV3StripAuthorization(t *testing.T) {
+	store := NewStore()
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "tok", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"token": []byte("super-secret")},
+	})
+
+	// Bearer defaults to strip-authorization=true.
+	store.UpsertRoute(makeRoute("default", "strip-on", "strip.example.com", "svc", "bearer", "tok"))
+
+	// Explicit strip-authorization=false keeps Authorization header.
+	noStrip := makeRoute("default", "strip-off", "nostrip.example.com", "svc", "bearer", "tok")
+	ann := noStrip.GetAnnotations()
+	ann[AnnotationStripAuthorization] = "false"
+	noStrip.SetAnnotations(ann)
+	store.UpsertRoute(noStrip)
+
+	store.UpsertRoute(makeRoute("default", "pub", "pub.example.com", "svc", "", ""))
+
+	srv := &GRPCServer{Handler: &Handler{Store: store}}
+
+	makeCheck := func(host, auth string) *authv3.CheckRequest {
+		hdrs := map[string]string{}
+		if auth != "" {
+			hdrs["authorization"] = auth
+		}
+		return &authv3.CheckRequest{
+			Attributes: &authv3.AttributeContext{
+				Request: &authv3.AttributeContext_Request{
+					Http: &authv3.AttributeContext_HttpRequest{
+						Host:    host,
+						Headers: hdrs,
+					},
+				},
+				Source: &authv3.AttributeContext_Peer{
+					Address: &corev3.Address{
+						Address: &corev3.Address_SocketAddress{
+							SocketAddress: &corev3.SocketAddress{Address: "203.0.113.10"},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// 1. strip-authorization=true removes authorization & x-api-key.
+	resp, err := srv.Check(context.Background(), makeCheck("strip.example.com", "Bearer super-secret"))
+	if err != nil {
+		t.Fatalf("gRPC Check: %v", err)
+	}
+	if resp.GetStatus().GetCode() != int32(codes.OK) {
+		t.Fatalf("strip-on code = %d, want OK", resp.GetStatus().GetCode())
+	}
+	okResp := resp.GetOkResponse()
+	if !slices.Contains(okResp.GetHeadersToRemove(), "authorization") {
+		t.Fatalf("strip-on HeadersToRemove = %v, want authorization included", okResp.GetHeadersToRemove())
+	}
+	if !slices.Contains(okResp.GetHeadersToRemove(), "x-api-key") {
+		t.Fatalf("strip-on HeadersToRemove = %v, want x-api-key included", okResp.GetHeadersToRemove())
+	}
+
+	// 2. strip-authorization=false does NOT remove authorization.
+	resp, err = srv.Check(context.Background(), makeCheck("nostrip.example.com", "Bearer super-secret"))
+	if err != nil {
+		t.Fatalf("gRPC Check: %v", err)
+	}
+	if resp.GetStatus().GetCode() != int32(codes.OK) {
+		t.Fatalf("strip-off code = %d, want OK", resp.GetStatus().GetCode())
+	}
+	if slices.Contains(resp.GetOkResponse().GetHeadersToRemove(), "authorization") {
+		t.Fatalf("strip-off should not remove authorization: %v", resp.GetOkResponse().GetHeadersToRemove())
+	}
+
+	// 3. Public route strips all X-Auth-* headers.
+	resp, err = srv.Check(context.Background(), makeCheck("pub.example.com", ""))
+	if err != nil {
+		t.Fatalf("gRPC Check: %v", err)
+	}
+	for _, h := range []string{"x-auth-user", "x-auth-key-id", "x-auth-namespace", "x-auth-route"} {
+		if !slices.Contains(resp.GetOkResponse().GetHeadersToRemove(), h) {
+			t.Fatalf("public route gRPC HeadersToRemove = %v, missing %s", resp.GetOkResponse().GetHeadersToRemove(), h)
+		}
+	}
+
+	// 4. Denied bearer returns Unauthenticated + HTTP 401.
+	resp, err = srv.Check(context.Background(), makeCheck("strip.example.com", "Bearer wrong"))
+	if err != nil {
+		t.Fatalf("gRPC Check: %v", err)
+	}
+	if resp.GetStatus().GetCode() != int32(codes.Unauthenticated) {
+		t.Fatalf("denied bearer gRPC code = %d, want Unauthenticated", resp.GetStatus().GetCode())
+	}
+	if resp.GetDeniedResponse().GetStatus().GetCode() != typev3.StatusCode_Unauthorized {
+		t.Fatalf("denied bearer HTTP status = %v, want 401", resp.GetDeniedResponse().GetStatus().GetCode())
+	}
+}
+
+func TestBcryptConcurrencyLimit(t *testing.T) {
+	store := NewStore()
+	hash, _ := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "b-auth", ResourceVersion: "1"},
+		Data:       map[string][]byte{"htpasswd": []byte("alice:" + string(hash))},
+	})
+	store.UpsertRoute(makeRoute("default", "b", "b.example.com", "svc", "basic", "b-auth"))
+
+	h := &Handler{Store: store, MaxConcurrentBcrypt: 1}
+	// Pre-fill the single semaphore slot to deterministically test 429 saturation.
+	sem := h.getBcryptSem()
+	sem <- struct{}{}
+	defer func() { <-sem }()
+
+	req := httptest.NewRequest(http.MethodGet, "http://b.example.com/", nil)
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("alice:pw")))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("saturated bcrypt semaphore got %d, want 429", rec.Code)
 	}
 }

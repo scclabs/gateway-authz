@@ -5,14 +5,19 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
@@ -34,21 +39,56 @@ var (
 
 func main() {
 	var (
-		listenAddr   string
-		healthAddr   string
-		realm        string
-		kubeconfig   string
-		resyncPeriod time.Duration
+		listenAddr            string
+		grpcListenAddr        string
+		healthAddr            string
+		realm                 string
+		kubeconfig            string
+		resyncPeriod          time.Duration
+		gatewayRefsRaw        string
+		unknownHostPolicy     string
+		trustXForwardedHost   bool
+		ownHostsRaw           string
+		trustedClientIPHeader string
+		xffNumTrustedHops     int
+		secretLabelSelector   string
+		maxConcurrentBcrypt   int
 	)
 	flag.StringVar(&listenAddr, "listen", ":8080", "Address to serve HTTP ext_authz checks on.")
+	flag.StringVar(&grpcListenAddr, "grpc-listen", ":9001", "Address to serve Envoy gRPC ext_authz v3 checks on (empty to disable).")
 	flag.StringVar(&healthAddr, "health-listen", ":8081", "Address to serve /healthz and /readyz on.")
 	flag.StringVar(&realm, "realm", "Gateway", "WWW-Authenticate Basic realm.")
 	flag.StringVar(&kubeconfig, "kubeconfig", "", "Optional kubeconfig path; defaults to in-cluster config.")
 	flag.DurationVar(&resyncPeriod, "resync-period", 10*time.Minute, "Informer resync period.")
+	flag.StringVar(&gatewayRefsRaw, "gateway-refs", "", "Optional comma-separated list of <namespace>/<name> Gateways to filter route spec.parentRefs.")
+	flag.StringVar(&unknownHostPolicy, "unknown-host-policy", authz.UnknownHostPolicyDeny, "Policy for hosts not matching any route: deny (default) or allow.")
+	flag.BoolVar(&trustXForwardedHost, "trust-x-forwarded-host", false, "Trust X-Forwarded-Host over :authority/Host (enable only when gateway overwrites it).")
+	flag.StringVar(&ownHostsRaw, "own-hosts", "", "Optional comma-separated service hostnames of gateway-authz itself to allow X-Forwarded-Host fallback when r.Host matches.")
+	flag.StringVar(&trustedClientIPHeader, "trusted-client-ip-header", "", "Optional gateway-overwritten client IP header (e.g. X-Client-IP). Disabled by default.")
+	flag.IntVar(&xffNumTrustedHops, "xff-num-trusted-hops", 1, "Number of trusted hops to strip from right-to-left in X-Forwarded-For.")
+	flag.StringVar(&secretLabelSelector, "secret-label-selector", authz.DefaultSecretLabelSelector, "Label selector restricting which Secrets are watched and cached.")
+	flag.IntVar(&maxConcurrentBcrypt, "max-concurrent-bcrypt", 0, "Max concurrent bcrypt verifications (0 defaults to max(4, 2*NumCPU)).")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
+
+	gatewayRefs, err := authz.ParseGatewayRefs(gatewayRefsRaw)
+	if err != nil {
+		logger.Error("Invalid --gateway-refs flag", "error", err)
+		os.Exit(1)
+	}
+	if unknownHostPolicy != authz.UnknownHostPolicyDeny && unknownHostPolicy != authz.UnknownHostPolicyAllow {
+		logger.Error("Invalid --unknown-host-policy flag", "value", unknownHostPolicy)
+		os.Exit(1)
+	}
+
+	var ownHosts []string
+	for _, part := range strings.Split(ownHostsRaw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			ownHosts = append(ownHosts, trimmed)
+		}
+	}
 
 	cfg, err := loadKubeConfig(kubeconfig)
 	if err != nil {
@@ -67,11 +107,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	store := authz.NewStore()
+	store := authz.NewStoreWithOptions(authz.StoreOptions{GatewayRefs: gatewayRefs})
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	coreFactory := informers.NewSharedInformerFactory(kubeClient, resyncPeriod)
+	var coreOpts []informers.SharedInformerOption
+	if sel := strings.TrimSpace(secretLabelSelector); sel != "" {
+		coreOpts = append(coreOpts, informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+			opts.LabelSelector = sel
+		}))
+	}
+	coreFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, resyncPeriod, coreOpts...)
 	secretInf := coreFactory.Core().V1().Secrets().Informer()
 	_, _ = secretInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { upsertSecret(store, obj) },
@@ -92,11 +138,27 @@ func main() {
 
 	var ready atomic.Bool
 	go func() {
-		if cache.WaitForCacheSync(ctx.Done(), secretInf.HasSynced, httpInf.HasSynced, policyInf.HasSynced) {
+		syncFuncs := []cache.InformerSynced{secretInf.HasSynced, httpInf.HasSynced, policyInf.HasSynced}
+		if grpcInf != nil {
+			syncFuncs = append(syncFuncs, grpcInf.HasSynced)
+		}
+		if cache.WaitForCacheSync(ctx.Done(), syncFuncs...) {
 			ready.Store(true)
 			logger.Info("Informer caches synced")
 		}
 	}()
+
+	authHandler := &authz.Handler{
+		Store:                 store,
+		Realm:                 realm,
+		Ready:                 ready.Load,
+		UnknownHostPolicy:     unknownHostPolicy,
+		TrustXForwardedHost:   trustXForwardedHost,
+		OwnHosts:              ownHosts,
+		TrustedClientIPHeader: trustedClientIPHeader,
+		XFFNumTrustedHops:     xffNumTrustedHops,
+		MaxConcurrentBcrypt:   maxConcurrentBcrypt,
+	}
 
 	healthMux := http.NewServeMux()
 	healthMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -114,13 +176,35 @@ func main() {
 
 	authSrv := &http.Server{
 		Addr:              listenAddr,
-		Handler:           &authz.Handler{Store: store, Realm: realm},
+		Handler:           authHandler,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32768,
 	}
 	healthSrv := &http.Server{
 		Addr:              healthAddr,
 		Handler:           healthMux,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32768,
+	}
+
+	var grpcSrv *grpc.Server
+	if strings.TrimSpace(grpcListenAddr) != "" {
+		lis, err := net.Listen("tcp", grpcListenAddr)
+		if err != nil {
+			logger.Error("Failed to listen for gRPC ext_authz server", "addr", grpcListenAddr, "error", err)
+			os.Exit(1)
+		}
+		grpcSrv = grpc.NewServer()
+		authv3.RegisterAuthorizationServer(grpcSrv, &authz.GRPCServer{Handler: authHandler})
+		go func() {
+			logger.Info("Starting ext_authz gRPC v3 server", "addr", grpcListenAddr)
+			if err := grpcSrv.Serve(lis); err != nil {
+				logger.Error("gRPC authz server exited", "error", err)
+				stop()
+			}
+		}()
 	}
 
 	go func() {
@@ -144,6 +228,9 @@ func main() {
 	defer cancel()
 	_ = authSrv.Shutdown(shutCtx)
 	_ = healthSrv.Shutdown(shutCtx)
+	if grpcSrv != nil {
+		grpcSrv.GracefulStop()
+	}
 }
 
 func loadKubeConfig(kubeconfig string) (*rest.Config, error) {
@@ -176,7 +263,7 @@ func deleteRoute(store *authz.Store, obj any) {
 		obj = tombstone.Obj
 	}
 	if u, ok := obj.(*unstructured.Unstructured); ok {
-		store.DeleteRoute(u.GetNamespace(), u.GetName())
+		store.DeleteRouteObject(u)
 	}
 }
 
