@@ -27,8 +27,9 @@ import (
 )
 
 var (
-	httpRouteGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
-	grpcRouteGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"}
+	httpRouteGVR    = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	grpcRouteGVR    = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"}
+	accessPolicyGVR = schema.GroupVersionResource{Group: "auth.scclabs.dev", Version: "v1alpha1", Resource: "httpaccesspolicies"}
 )
 
 func main() {
@@ -83,13 +84,15 @@ func main() {
 	registerRouteHandlers(store, httpInf)
 	grpcInf := dynFactory.ForResource(grpcRouteGVR).Informer()
 	registerRouteHandlers(store, grpcInf)
+	policyInf := dynFactory.ForResource(accessPolicyGVR).Informer()
+	registerAccessPolicyHandlers(store, policyInf)
 
 	coreFactory.Start(ctx.Done())
 	dynFactory.Start(ctx.Done())
 
 	var ready atomic.Bool
 	go func() {
-		if cache.WaitForCacheSync(ctx.Done(), secretInf.HasSynced, httpInf.HasSynced) {
+		if cache.WaitForCacheSync(ctx.Done(), secretInf.HasSynced, httpInf.HasSynced, policyInf.HasSynced) {
 			ready.Store(true)
 			logger.Info("Informer caches synced")
 		}
@@ -189,5 +192,28 @@ func deleteSecret(store *authz.Store, obj any) {
 	}
 	if sec, ok := obj.(*corev1.Secret); ok {
 		store.DeleteSecret(sec.Namespace, sec.Name)
+	}
+}
+
+func registerAccessPolicyHandlers(store *authz.Store, inf cache.SharedIndexInformer) {
+	_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { upsertAccessPolicy(store, obj) },
+		UpdateFunc: func(_, obj any) { upsertAccessPolicy(store, obj) },
+		DeleteFunc: func(obj any) { deleteAccessPolicy(store, obj) },
+	})
+}
+
+func upsertAccessPolicy(store *authz.Store, obj any) {
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		store.UpsertAccessPolicy(u)
+	}
+}
+
+func deleteAccessPolicy(store *authz.Store, obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		store.DeleteAccessPolicy(u.GetNamespace(), u.GetName())
 	}
 }

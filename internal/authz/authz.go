@@ -1,12 +1,16 @@
 package authz
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +24,11 @@ const (
 
 	ModeBasic  = "basic"
 	ModeBearer = "bearer"
+
+	AccessModeAllowList = "AllowList"
+	AccessModeDenyOnly  = "DenyOnly"
+
+	maxBasicCacheEntries = 4096
 )
 
 // RoutePolicy holds the parsed authentication policy for one HTTPRoute/GRPCRoute.
@@ -27,15 +36,57 @@ type RoutePolicy struct {
 	Namespace          string
 	Name               string
 	Hostnames          []string
+	BackendServices    []string
 	Mode               string
 	SecretName         string
 	StripAuthorization bool
 }
 
+// CIDRRule is a parsed IPv4/IPv6 CIDR entry with an optional expiry timestamp.
+type CIDRRule struct {
+	Prefix    netip.Prefix
+	ExpiresAt *time.Time
+}
+
+func (r CIDRRule) activeAt(now time.Time) bool {
+	return r.ExpiresAt == nil || now.Before(*r.ExpiresAt)
+}
+
+// AccessPolicy holds a parsed HTTPAccessPolicy for IP CIDR access control.
+type AccessPolicy struct {
+	Namespace          string
+	Name               string
+	Mode               string // AllowList (default) or DenyOnly
+	Disabled           bool
+	TargetRouteNames   []string
+	TargetServiceNames []string
+	AllowedCIDRs       []CIDRRule
+	DeniedCIDRs        []CIDRRule
+}
+
+func (p AccessPolicy) matchesRoute(pol RoutePolicy) bool {
+	if p.Disabled {
+		return false
+	}
+	if len(p.TargetRouteNames) == 0 && len(p.TargetServiceNames) == 0 {
+		return true
+	}
+	if slices.Contains(p.TargetRouteNames, pol.Name) {
+		return true
+	}
+	for _, svc := range pol.BackendServices {
+		if slices.Contains(p.TargetServiceNames, svc) {
+			return true
+		}
+	}
+	return false
+}
+
 // SecretCredentials holds pre-parsed credentials from a Kubernetes Secret.
 type SecretCredentials struct {
-	BasicUsers  map[string]basicEntry // username -> entry
-	BearerKeys  []bearerEntry
+	ResourceVersion string
+	BasicUsers      map[string]basicEntry // username -> entry
+	BearerKeys      []bearerEntry
 }
 
 type basicEntry struct {
@@ -48,21 +99,33 @@ type bearerEntry struct {
 	token []byte
 }
 
-// Store maintains an in-memory, concurrency-safe index of routes by hostname
-// and credentials by namespace/secretName.
+type basicCacheKey struct {
+	secretKey string
+	rv        string
+	authHash  [32]byte
+}
+
+// Store maintains an in-memory, concurrency-safe index of routes by hostname,
+// IP access policies by namespace, and credentials by namespace/secretName.
 type Store struct {
-	mu          sync.RWMutex
-	routesByKey map[string]RoutePolicy       // "ns/name" -> policy
-	hostIndex   map[string]RoutePolicy       // normalized host -> policy
-	secrets     map[string]SecretCredentials // "ns/name" -> credentials
+	mu           sync.RWMutex
+	routesByKey  map[string]RoutePolicy             // "ns/name" -> policy
+	hostIndex    map[string]RoutePolicy             // normalized host -> policy
+	secrets      map[string]SecretCredentials       // "ns/name" -> credentials
+	policiesByNS map[string]map[string]AccessPolicy // ns -> name -> policy
+
+	basicCacheMu sync.RWMutex
+	basicCache   map[basicCacheKey]string // key -> verified username
 }
 
 // NewStore creates an empty Store.
 func NewStore() *Store {
 	return &Store{
-		routesByKey: map[string]RoutePolicy{},
-		hostIndex:   map[string]RoutePolicy{},
-		secrets:     map[string]SecretCredentials{},
+		routesByKey:  map[string]RoutePolicy{},
+		hostIndex:    map[string]RoutePolicy{},
+		secrets:      map[string]SecretCredentials{},
+		policiesByNS: map[string]map[string]AccessPolicy{},
+		basicCache:   map[basicCacheKey]string{},
 	}
 }
 
@@ -93,6 +156,7 @@ func (s *Store) UpsertRoute(u *unstructured.Unstructured) {
 		Namespace:          ns,
 		Name:               name,
 		Hostnames:          hosts,
+		BackendServices:    extractBackendServices(u),
 		Mode:               mode,
 		SecretName:         secretName,
 		StripAuthorization: strip,
@@ -136,6 +200,7 @@ func (s *Store) UpsertSecret(sec *corev1.Secret) {
 		return
 	}
 	creds := parseSecretCredentials(sec.Data)
+	creds.ResourceVersion = sec.ResourceVersion
 	key := sec.Namespace + "/" + sec.Name
 	s.mu.Lock()
 	s.secrets[key] = creds
@@ -149,36 +214,127 @@ func (s *Store) DeleteSecret(ns, name string) {
 	s.mu.Unlock()
 }
 
-func (s *Store) lookup(host string) (RoutePolicy, SecretCredentials, bool, bool) {
+// UpsertAccessPolicy parses and stores an unstructured HTTPAccessPolicy.
+func (s *Store) UpsertAccessPolicy(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	ns, name := u.GetNamespace(), u.GetName()
+	mode, _, _ := unstructured.NestedString(u.Object, "spec", "mode")
+	if strings.TrimSpace(mode) == "" {
+		mode = AccessModeAllowList
+	}
+	disabled, _, _ := unstructured.NestedBool(u.Object, "spec", "disabled")
+	targetRoutes, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "targetRouteNames")
+	targetSvcs, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "targetServiceNames")
+
+	pol := AccessPolicy{
+		Namespace:          ns,
+		Name:               name,
+		Mode:               mode,
+		Disabled:           disabled,
+		TargetRouteNames:   targetRoutes,
+		TargetServiceNames: targetSvcs,
+		AllowedCIDRs:       parseCIDRRules(u, "allowedCIDRs"),
+		DeniedCIDRs:        parseCIDRRules(u, "deniedCIDRs"),
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.policiesByNS[ns] == nil {
+		s.policiesByNS[ns] = map[string]AccessPolicy{}
+	}
+	s.policiesByNS[ns][name] = pol
+}
+
+// DeleteAccessPolicy removes an HTTPAccessPolicy from the store.
+func (s *Store) DeleteAccessPolicy(ns, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.policiesByNS[ns]; m != nil {
+		delete(m, name)
+		if len(m) == 0 {
+			delete(s.policiesByNS, ns)
+		}
+	}
+}
+
+func (s *Store) lookup(host string) (RoutePolicy, []AccessPolicy, SecretCredentials, bool, bool) {
 	nh := normalizeHost(host)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	pol, ok := s.hostIndex[nh]
 	if !ok {
-		return RoutePolicy{}, SecretCredentials{}, false, false
+		return RoutePolicy{}, nil, SecretCredentials{}, false, false
 	}
+
+	var matchedPolicies []AccessPolicy
+	for _, ap := range s.policiesByNS[pol.Namespace] {
+		if ap.matchesRoute(pol) {
+			matchedPolicies = append(matchedPolicies, ap)
+		}
+	}
+
 	if pol.SecretName == "" {
-		return pol, SecretCredentials{}, true, false
+		return pol, matchedPolicies, SecretCredentials{}, true, false
 	}
 	creds, secOK := s.secrets[pol.Namespace+"/"+pol.SecretName]
-	return pol, creds, true, secOK
+	return pol, matchedPolicies, creds, true, secOK
+}
+
+func (s *Store) lookupBasicCache(key basicCacheKey) (string, bool) {
+	s.basicCacheMu.RLock()
+	user, ok := s.basicCache[key]
+	s.basicCacheMu.RUnlock()
+	return user, ok
+}
+
+func (s *Store) storeBasicCache(key basicCacheKey, user string) {
+	s.basicCacheMu.Lock()
+	if len(s.basicCache) >= maxBasicCacheEntries {
+		clear(s.basicCache)
+	}
+	s.basicCache[key] = user
+	s.basicCacheMu.Unlock()
 }
 
 // Handler implements HTTP ext_authz backed by a Store.
 type Handler struct {
 	Store *Store
 	Realm string
+	Now   func() time.Time
 }
 
-// ServeHTTP evaluates gateway authentication for an incoming ext_authz check.
+func (h *Handler) now() time.Time {
+	if h.Now != nil {
+		return h.Now()
+	}
+	return time.Now()
+}
+
+// ServeHTTP evaluates IP access policies and gateway authentication for an incoming ext_authz check.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := r.Header.Get("X-Forwarded-Host")
 	if strings.TrimSpace(host) == "" {
 		host = r.Host
 	}
-	pol, creds, routeFound, secretFound := h.Store.lookup(host)
-	// Presence of auth.scclabs.dev/mode enables private auth; omitted passes through.
-	if !routeFound || pol.Mode == "" || pol.Mode == "none" {
+	pol, accessPolicies, creds, routeFound, secretFound := h.Store.lookup(host)
+	if !routeFound {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// 1. Evaluate IP CIDR access policies before Basic/Bearer auth.
+	if len(accessPolicies) > 0 {
+		clientIP, ok := extractClientIP(r)
+		if !ok || !evaluateIPAccess(clientIP, accessPolicies, h.now()) {
+			denyIP(w, pol.Mode == ModeBearer)
+			return
+		}
+	}
+
+	// 2. Presence of auth.scclabs.dev/mode enables private auth; omitted passes through.
+	if pol.Mode == "" || pol.Mode == "none" {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -194,7 +350,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			denyBasic(w, realm)
 			return
 		}
-		user, ok := verifyBasic(r.Header.Get("Authorization"), creds)
+		authHeader := r.Header.Get("Authorization")
+		ck := basicCacheKey{
+			secretKey: pol.Namespace + "/" + pol.SecretName,
+			rv:        creds.ResourceVersion,
+			authHash:  sha256.Sum256([]byte(authHeader)),
+		}
+		user, ok := h.Store.lookupBasicCache(ck)
+		if !ok {
+			user, ok = verifyBasic(authHeader, creds)
+			if ok {
+				h.Store.storeBasicCache(ck, user)
+			}
+		}
 		if !ok {
 			denyBasic(w, realm)
 			return
@@ -223,6 +391,69 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Unknown auth mode fails closed.
 		http.Error(w, "Forbidden", http.StatusForbidden)
 	}
+}
+
+func evaluateIPAccess(ip netip.Addr, policies []AccessPolicy, now time.Time) bool {
+	// Denied CIDRs take precedence across all matching policies.
+	for _, ap := range policies {
+		for _, rule := range ap.DeniedCIDRs {
+			if rule.activeAt(now) && rule.Prefix.Contains(ip) {
+				return false
+			}
+		}
+	}
+	// Every matching AllowList policy must permit the IP (fail-closed if empty/expired).
+	for _, ap := range policies {
+		if ap.Mode == AccessModeDenyOnly {
+			continue
+		}
+		allowed := false
+		for _, rule := range ap.AllowedCIDRs {
+			if rule.activeAt(now) && rule.Prefix.Contains(ip) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	return true
+}
+
+func extractClientIP(r *http.Request) (netip.Addr, bool) {
+	candidates := []string{
+		r.Header.Get("X-Client-IP"),
+		r.Header.Get("X-Forwarded-For"),
+		r.RemoteAddr,
+	}
+	for _, raw := range candidates {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if first, _, ok := strings.Cut(raw, ","); ok {
+			raw = strings.TrimSpace(first)
+		}
+		if host, _, err := net.SplitHostPort(raw); err == nil {
+			raw = host
+		}
+		raw = strings.Trim(raw, "[]")
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			return addr.Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func denyIP(w http.ResponseWriter, jsonResp bool) {
+	if jsonResp {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"message":"IP address not allowed","type":"access_denied"}}` + "\n"))
+		return
+	}
+	http.Error(w, "Forbidden", http.StatusForbidden)
 }
 
 func denyBasic(w http.ResponseWriter, realm string) {
@@ -295,6 +526,71 @@ func verifyBearer(authHeader, apiKeyHeader string, creds SecretCredentials) (str
 		}
 	}
 	return matchedID, matched
+}
+
+func extractBackendServices(u *unstructured.Unstructured) []string {
+	rules, _, _ := unstructured.NestedSlice(u.Object, "spec", "rules")
+	var out []string
+	for _, rawRule := range rules {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			continue
+		}
+		refs, _, _ := unstructured.NestedSlice(rule, "backendRefs")
+		for _, rawRef := range refs {
+			ref, ok := rawRef.(map[string]any)
+			if !ok {
+				continue
+			}
+			kind, _, _ := unstructured.NestedString(ref, "kind")
+			if kind != "" && kind != "Service" {
+				continue
+			}
+			name, _, _ := unstructured.NestedString(ref, "name")
+			name = strings.TrimSpace(name)
+			if name != "" && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+func parseCIDRRules(u *unstructured.Unstructured, field string) []CIDRRule {
+	items, _, _ := unstructured.NestedSlice(u.Object, "spec", field)
+	out := make([]CIDRRule, 0, len(items))
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		cidrStr, _, _ := unstructured.NestedString(m, "cidr")
+		prefix, err := parsePrefixOrAddr(cidrStr)
+		if err != nil {
+			continue
+		}
+		rule := CIDRRule{Prefix: prefix}
+		if expStr, _, _ := unstructured.NestedString(m, "expiresAt"); strings.TrimSpace(expStr) != "" {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(expStr)); err == nil {
+				rule.ExpiresAt = &t
+			}
+		}
+		out = append(out, rule)
+	}
+	return out
+}
+
+func parsePrefixOrAddr(raw string) (netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if p, err := netip.ParsePrefix(raw); err == nil {
+		return p.Masked(), nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 func parseSecretCredentials(data map[string][]byte) SecretCredentials {
