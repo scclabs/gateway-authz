@@ -11,6 +11,13 @@ spec:
   traffic:
     extAuth:
       failureMode: FailClosed
+      cache:
+        key:
+          - request.host
+          - request.headers["authorization"]
+          - request.headers["x-api-key"]
+        maxEntries: 4096
+        ttl: 30s
       backendRef:
         name: gateway-authz
         port: 8080
