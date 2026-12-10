@@ -18,19 +18,8 @@ spec:
           - '"authorization" in request.headers ? request.headers["authorization"] : ""'
           - '"x-api-key" in request.headers ? request.headers["x-api-key"] : ""'
         maxEntries: 4096
-        ttl: 60s
+        ttl: 5s
       backendRef:
         name: gateway-authz
-        port: 8080
-      http:
-        addRequestHeaders:
-          x-client-ip: source.address
-          x-forwarded-host: request.host
-        allowedRequestHeaders:
-          - authorization
-          - x-api-key
-        allowedResponseHeaders:
-          - x-auth-user
-          - x-auth-key-id
-          - x-auth-namespace
-          - x-auth-route
+        port: 9001
+      grpc: {}

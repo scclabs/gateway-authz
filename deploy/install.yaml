@@ -60,11 +60,16 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - --listen=:8080
+            - --grpc-listen=:9001
             - --health-listen=:8081
             - --realm=Gateway
+            - --unknown-host-policy=deny
+            - --secret-label-selector=auth.scclabs.dev/credentials=true
           ports:
             - name: http
               containerPort: 8080
+            - name: grpc
+              containerPort: 9001
             - name: health
               containerPort: 8081
           securityContext:
@@ -102,3 +107,7 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    - name: grpc
+      port: 9001
+      targetPort: grpc
+      appProtocol: grpc

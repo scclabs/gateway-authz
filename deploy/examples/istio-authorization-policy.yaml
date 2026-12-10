@@ -1,20 +1,11 @@
-# Register gateway-authz in Istio meshConfig.extensionProviders:
+# Register gateway-authz in Istio meshConfig.extensionProviders (gRPC ext_authz v3
+# is recommended so auth.scclabs.dev/strip-authorization removes Authorization/X-Api-Key
+# via OkHttpResponse.HeadersToRemove):
 #   extensionProviders:
 #     - name: gateway-authz
-#       envoyExtAuthzHttp:
+#       envoyExtAuthzGrpc:
 #         service: gateway-authz.gateway-system.svc.cluster.local
-#         port: 8080
-#         includeRequestHeadersInCheck:
-#           - authorization
-#           - x-api-key
-#         headersToUpstreamOnAllow:
-#           - x-auth-user
-#           - x-auth-key-id
-#           - x-auth-namespace
-#           - x-auth-route
-#         headersToDownstreamOnDeny:
-#           - www-authenticate
-#           - content-type
+#         port: 9001
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
