@@ -56,6 +56,7 @@ func main() {
 		grpcTrustXFF               bool
 		secretLabelSelector        string
 		maxConcurrentBcrypt        int
+		shutdownDelay              time.Duration
 	)
 	flag.StringVar(&listenAddr, "listen", ":8080", "Address to serve HTTP ext_authz checks on.")
 	flag.StringVar(&grpcListenAddr, "grpc-listen", ":9001", "Address to serve Envoy gRPC ext_authz v3 checks on (empty to disable).")
@@ -73,6 +74,7 @@ func main() {
 	flag.BoolVar(&grpcTrustXFF, "grpc-trust-xff", false, "Prefer X-Forwarded-For over gRPC AttributeContext.Source.Address (disabled by default).")
 	flag.StringVar(&secretLabelSelector, "secret-label-selector", authz.DefaultSecretLabelSelector, "Label selector restricting which Secrets are watched and cached.")
 	flag.IntVar(&maxConcurrentBcrypt, "max-concurrent-bcrypt", 0, "Max concurrent bcrypt verifications (0 defaults to max(4, 2*NumCPU)).")
+	flag.DurationVar(&shutdownDelay, "shutdown-delay", 0, "Optional delay after marking /readyz not-ready before closing listeners on SIGTERM.")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -89,6 +91,18 @@ func main() {
 	}
 	if xffNumTrustedHops < 0 {
 		logger.Error("Invalid --xff-num-trusted-hops flag: must be >= 0", "value", xffNumTrustedHops)
+		os.Exit(1)
+	}
+	if maxConcurrentBcrypt < 0 {
+		logger.Error("Invalid --max-concurrent-bcrypt flag: must be >= 0", "value", maxConcurrentBcrypt)
+		os.Exit(1)
+	}
+	if resyncPeriod < 0 {
+		logger.Error("Invalid --resync-period flag: must be >= 0", "value", resyncPeriod)
+		os.Exit(1)
+	}
+	if shutdownDelay < 0 {
+		logger.Error("Invalid --shutdown-delay flag: must be >= 0", "value", shutdownDelay)
 		os.Exit(1)
 	}
 
@@ -128,28 +142,73 @@ func main() {
 	}
 	coreFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, resyncPeriod, coreOpts...)
 	secretInf := coreFactory.Core().V1().Secrets().Informer()
-	_, _ = secretInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	secretReg, err := secretInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { upsertSecret(store, obj) },
 		UpdateFunc: func(_, obj any) { upsertSecret(store, obj) },
 		DeleteFunc: func(obj any) { deleteSecret(store, obj) },
 	})
+	if err != nil {
+		logger.Error("Failed to register Secret event handler", "error", err)
+		os.Exit(1)
+	}
 
 	dynFactory := dynamicinformer.NewDynamicSharedInformerFactory(dynClient, resyncPeriod)
 	httpInf := dynFactory.ForResource(httpRouteGVR).Informer()
-	registerRouteHandlers(store, httpInf)
+	httpReg, err := registerRouteHandlers(store, httpInf)
+	if err != nil {
+		logger.Error("Failed to register HTTPRoute event handler", "error", err)
+		os.Exit(1)
+	}
 	grpcInf := dynFactory.ForResource(grpcRouteGVR).Informer()
-	registerRouteHandlers(store, grpcInf)
+	grpcReg, err := registerRouteHandlers(store, grpcInf)
+	if err != nil {
+		logger.Error("Failed to register GRPCRoute event handler", "error", err)
+		os.Exit(1)
+	}
 	policyInf := dynFactory.ForResource(accessPolicyGVR).Informer()
-	registerAccessPolicyHandlers(store, policyInf)
+	policyReg, err := registerAccessPolicyHandlers(store, policyInf)
+	if err != nil {
+		logger.Error("Failed to register HTTPAccessPolicy event handler", "error", err)
+		os.Exit(1)
+	}
+
+	// Bind all listeners synchronously before starting informers so port conflicts
+	// fail fast with a non-zero exit code and leave no leaked sockets.
+	healthLis, err := net.Listen("tcp", healthAddr)
+	if err != nil {
+		logger.Error("Failed to listen for health server", "addr", healthAddr, "error", err)
+		os.Exit(1)
+	}
+	authLis, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		_ = healthLis.Close()
+		logger.Error("Failed to listen for HTTP ext_authz server", "addr", listenAddr, "error", err)
+		os.Exit(1)
+	}
+	var grpcLis net.Listener
+	if strings.TrimSpace(grpcListenAddr) != "" {
+		grpcLis, err = net.Listen("tcp", grpcListenAddr)
+		if err != nil {
+			_ = authLis.Close()
+			_ = healthLis.Close()
+			logger.Error("Failed to listen for gRPC ext_authz server", "addr", grpcListenAddr, "error", err)
+			os.Exit(1)
+		}
+	}
 
 	coreFactory.Start(ctx.Done())
 	dynFactory.Start(ctx.Done())
 
 	var ready atomic.Bool
+	var draining atomic.Bool
 	go func() {
-		syncFuncs := []cache.InformerSynced{secretInf.HasSynced, httpInf.HasSynced, policyInf.HasSynced}
-		if grpcInf != nil {
-			syncFuncs = append(syncFuncs, grpcInf.HasSynced)
+		// Wait for event handler registrations (not just informer caches) so every initial
+		// LIST object has already been indexed in store before marking ready.
+		syncFuncs := []cache.InformerSynced{
+			secretReg.HasSynced,
+			httpReg.HasSynced,
+			grpcReg.HasSynced,
+			policyReg.HasSynced,
 		}
 		warnTimer := time.AfterFunc(15*time.Second, func() {
 			if !ready.Load() {
@@ -184,7 +243,7 @@ func main() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	healthMux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !ready.Load() {
+		if !ready.Load() || draining.Load() {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
@@ -211,19 +270,16 @@ func main() {
 		MaxHeaderBytes:    32768,
 	}
 
+	var serverFailed atomic.Bool
 	var grpcSrv *grpc.Server
-	if strings.TrimSpace(grpcListenAddr) != "" {
-		lis, err := net.Listen("tcp", grpcListenAddr)
-		if err != nil {
-			logger.Error("Failed to listen for gRPC ext_authz server", "addr", grpcListenAddr, "error", err)
-			os.Exit(1)
-		}
+	if grpcLis != nil {
 		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(1 << 20))
 		authv3.RegisterAuthorizationServer(grpcSrv, &authz.GRPCServer{Handler: authHandler})
 		go func() {
 			logger.Info("Starting ext_authz gRPC v3 server", "addr", grpcListenAddr)
-			if err := grpcSrv.Serve(lis); err != nil {
+			if err := grpcSrv.Serve(grpcLis); err != nil {
 				logger.Error("gRPC authz server exited", "error", err)
+				serverFailed.Store(true)
 				stop()
 			}
 		}()
@@ -231,20 +287,27 @@ func main() {
 
 	go func() {
 		logger.Info("Starting health server", "addr", healthAddr)
-		if err := healthSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := healthSrv.Serve(healthLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("Health server exited", "error", err)
+			serverFailed.Store(true)
 			stop()
 		}
 	}()
 	go func() {
 		logger.Info("Starting ext_authz HTTP server", "addr", listenAddr)
-		if err := authSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := authSrv.Serve(authLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("Authz server exited", "error", err)
+			serverFailed.Store(true)
 			stop()
 		}
 	}()
 
 	<-ctx.Done()
+	draining.Store(true)
+	if shutdownDelay > 0 && !serverFailed.Load() {
+		logger.Info("Draining before shutdown", "delay", shutdownDelay.String())
+		time.Sleep(shutdownDelay)
+	}
 	logger.Info("Shutting down servers")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -276,6 +339,9 @@ func main() {
 		}()
 	}
 	wg.Wait()
+	if serverFailed.Load() {
+		os.Exit(1)
+	}
 }
 
 func loadKubeConfig(kubeconfig string) (*rest.Config, error) {
@@ -289,8 +355,8 @@ func loadKubeConfig(kubeconfig string) (*rest.Config, error) {
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{}).ClientConfig()
 }
 
-func registerRouteHandlers(store *authz.Store, inf cache.SharedIndexInformer) {
-	_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+func registerRouteHandlers(store *authz.Store, inf cache.SharedIndexInformer) (cache.ResourceEventHandlerRegistration, error) {
+	return inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { upsertRoute(store, obj) },
 		UpdateFunc: func(_, obj any) { upsertRoute(store, obj) },
 		DeleteFunc: func(obj any) { deleteRoute(store, obj) },
@@ -327,8 +393,8 @@ func deleteSecret(store *authz.Store, obj any) {
 	}
 }
 
-func registerAccessPolicyHandlers(store *authz.Store, inf cache.SharedIndexInformer) {
-	_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+func registerAccessPolicyHandlers(store *authz.Store, inf cache.SharedIndexInformer) (cache.ResourceEventHandlerRegistration, error) {
+	return inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { upsertAccessPolicy(store, obj) },
 		UpdateFunc: func(_, obj any) { upsertAccessPolicy(store, obj) },
 		DeleteFunc: func(obj any) { deleteAccessPolicy(store, obj) },

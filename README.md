@@ -36,3 +36,15 @@ Install the CRD (`deploy/crds/auth.scclabs.dev_httpaccesspolicies.yaml`) and cre
 - `--gateway-refs=<ns>/<name>[,...]`: restrict indexed routes and `Accepted` status evaluation to specific `Gateway` parentRefs (recommended on multi-gateway clusters).
 - `--unknown-host-policy=deny|allow`: fail closed (`deny`, default) or pass through (`allow`) when no route matches the request host.
 - `--trusted-client-ip-header=<header>`: optional gateway-overwritten client IP header for HTTP `ext_authz` (e.g. `X-Client-IP`). In gRPC `ext_authz` v3, `AttributeContext.Source.Address` is used automatically.
+- `--shutdown-delay=<duration>`: optional grace delay after flipping `/readyz` to `503` on `SIGTERM` before closing listeners (e.g. `2s` in Kubernetes for `EndpointSlice` propagation).
+
+## Testing
+
+- **Unit + Process-Level Full-Lifecycle E2E Suite** (spawns the compiled `gateway-authz` binary against a mock Kubernetes API server with race detection):
+  ```bash
+  go test -v -race -count=1 ./...
+  ```
+- **Live Kubernetes Cluster E2E Suite** (runs end-to-end against `agentgateway` + live `gateway-authz` pods in `bz1-dev1`, including HA pod-deletion failover and orphan cleanup):
+  ```bash
+  go test -v -tags=e2e_cluster -run '^TestClusterE2E_' -count=1 -timeout 10m ./test/e2e/...
+  ```
