@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -39,20 +40,22 @@ var (
 
 func main() {
 	var (
-		listenAddr            string
-		grpcListenAddr        string
-		healthAddr            string
-		realm                 string
-		kubeconfig            string
-		resyncPeriod          time.Duration
-		gatewayRefsRaw        string
-		unknownHostPolicy     string
-		trustXForwardedHost   bool
-		ownHostsRaw           string
-		trustedClientIPHeader string
-		xffNumTrustedHops     int
-		secretLabelSelector   string
-		maxConcurrentBcrypt   int
+		listenAddr                 string
+		grpcListenAddr             string
+		healthAddr                 string
+		realm                      string
+		kubeconfig                 string
+		resyncPeriod               time.Duration
+		gatewayRefsRaw             string
+		unknownHostPolicy          string
+		trustXForwardedHost        bool
+		ownHostsRaw                string
+		trustedClientIPHeader      string
+		trustXEnvoyExternalAddress bool
+		xffNumTrustedHops          int
+		grpcTrustXFF               bool
+		secretLabelSelector        string
+		maxConcurrentBcrypt        int
 	)
 	flag.StringVar(&listenAddr, "listen", ":8080", "Address to serve HTTP ext_authz checks on.")
 	flag.StringVar(&grpcListenAddr, "grpc-listen", ":9001", "Address to serve Envoy gRPC ext_authz v3 checks on (empty to disable).")
@@ -65,7 +68,9 @@ func main() {
 	flag.BoolVar(&trustXForwardedHost, "trust-x-forwarded-host", false, "Trust X-Forwarded-Host over :authority/Host (enable only when gateway overwrites it).")
 	flag.StringVar(&ownHostsRaw, "own-hosts", "", "Optional comma-separated service hostnames of gateway-authz itself to allow X-Forwarded-Host fallback when r.Host matches.")
 	flag.StringVar(&trustedClientIPHeader, "trusted-client-ip-header", "", "Optional gateway-overwritten client IP header (e.g. X-Client-IP). Disabled by default.")
-	flag.IntVar(&xffNumTrustedHops, "xff-num-trusted-hops", 1, "Number of trusted hops to strip from right-to-left in X-Forwarded-For.")
+	flag.BoolVar(&trustXEnvoyExternalAddress, "trust-x-envoy-external-address", false, "Trust X-Envoy-External-Address for client IP extraction (enable only behind Envoy with use_remote_address).")
+	flag.IntVar(&xffNumTrustedHops, "xff-num-trusted-hops", 1, "Number of trusted hops to strip right-to-left in X-Forwarded-For for HTTP ext_authz (0 disables XFF).")
+	flag.BoolVar(&grpcTrustXFF, "grpc-trust-xff", false, "Prefer X-Forwarded-For over gRPC AttributeContext.Source.Address (disabled by default).")
 	flag.StringVar(&secretLabelSelector, "secret-label-selector", authz.DefaultSecretLabelSelector, "Label selector restricting which Secrets are watched and cached.")
 	flag.IntVar(&maxConcurrentBcrypt, "max-concurrent-bcrypt", 0, "Max concurrent bcrypt verifications (0 defaults to max(4, 2*NumCPU)).")
 	flag.Parse()
@@ -80,6 +85,10 @@ func main() {
 	}
 	if unknownHostPolicy != authz.UnknownHostPolicyDeny && unknownHostPolicy != authz.UnknownHostPolicyAllow {
 		logger.Error("Invalid --unknown-host-policy flag", "value", unknownHostPolicy)
+		os.Exit(1)
+	}
+	if xffNumTrustedHops < 0 {
+		logger.Error("Invalid --xff-num-trusted-hops flag: must be >= 0", "value", xffNumTrustedHops)
 		os.Exit(1)
 	}
 
@@ -142,6 +151,12 @@ func main() {
 		if grpcInf != nil {
 			syncFuncs = append(syncFuncs, grpcInf.HasSynced)
 		}
+		warnTimer := time.AfterFunc(15*time.Second, func() {
+			if !ready.Load() {
+				logger.Warn("Informer caches still syncing after 15s; verify Gateway API and HTTPAccessPolicy CRDs and RBAC permissions")
+			}
+		})
+		defer warnTimer.Stop()
 		if cache.WaitForCacheSync(ctx.Done(), syncFuncs...) {
 			ready.Store(true)
 			logger.Info("Informer caches synced")
@@ -149,15 +164,18 @@ func main() {
 	}()
 
 	authHandler := &authz.Handler{
-		Store:                 store,
-		Realm:                 realm,
-		Ready:                 ready.Load,
-		UnknownHostPolicy:     unknownHostPolicy,
-		TrustXForwardedHost:   trustXForwardedHost,
-		OwnHosts:              ownHosts,
-		TrustedClientIPHeader: trustedClientIPHeader,
-		XFFNumTrustedHops:     xffNumTrustedHops,
-		MaxConcurrentBcrypt:   maxConcurrentBcrypt,
+		Store:                      store,
+		Realm:                      realm,
+		Ready:                      ready.Load,
+		UnknownHostPolicy:          unknownHostPolicy,
+		TrustXForwardedHost:        trustXForwardedHost,
+		OwnHosts:                   ownHosts,
+		TrustedClientIPHeader:      trustedClientIPHeader,
+		TrustXEnvoyExternalAddress: trustXEnvoyExternalAddress,
+		XFFNumTrustedHops:          xffNumTrustedHops,
+		XFFDisabled:                xffNumTrustedHops == 0,
+		GRPCTrustXFF:               grpcTrustXFF,
+		MaxConcurrentBcrypt:        maxConcurrentBcrypt,
 	}
 
 	healthMux := http.NewServeMux()
@@ -178,6 +196,8 @@ func main() {
 		Addr:              listenAddr,
 		Handler:           authHandler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32768,
 	}
@@ -185,6 +205,8 @@ func main() {
 		Addr:              healthAddr,
 		Handler:           healthMux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32768,
 	}
@@ -196,7 +218,7 @@ func main() {
 			logger.Error("Failed to listen for gRPC ext_authz server", "addr", grpcListenAddr, "error", err)
 			os.Exit(1)
 		}
-		grpcSrv = grpc.NewServer()
+		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(1 << 20))
 		authv3.RegisterAuthorizationServer(grpcSrv, &authz.GRPCServer{Handler: authHandler})
 		go func() {
 			logger.Info("Starting ext_authz gRPC v3 server", "addr", grpcListenAddr)
@@ -226,11 +248,34 @@ func main() {
 	logger.Info("Shutting down servers")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = authSrv.Shutdown(shutCtx)
-	_ = healthSrv.Shutdown(shutCtx)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = authSrv.Shutdown(shutCtx)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = healthSrv.Shutdown(shutCtx)
+	}()
 	if grpcSrv != nil {
-		grpcSrv.GracefulStop()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			done := make(chan struct{})
+			go func() {
+				grpcSrv.GracefulStop()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-shutCtx.Done():
+				grpcSrv.Stop()
+			}
+		}()
 	}
+	wg.Wait()
 }
 
 func loadKubeConfig(kubeconfig string) (*rest.Config, error) {

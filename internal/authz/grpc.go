@@ -23,52 +23,77 @@ type GRPCServer struct {
 
 // Check evaluates an Envoy ext_authz v3 CheckRequest.
 func (g *GRPCServer) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
+	if g == nil || g.Handler == nil {
+		return deniedGRPCResponse(Decision{
+			StatusCode: http.StatusServiceUnavailable,
+			TextBody:   "Service Unavailable",
+		}), nil
+	}
+
 	httpReq := req.GetAttributes().GetRequest().GetHttp()
 	headers := httpReq.GetHeaders()
 
-	getHeader := func(name string) string {
+	getHeader := func(name string) (string, int) {
 		if len(headers) == 0 {
-			return ""
-		}
-		if v, ok := headers[name]; ok {
-			return v
+			return "", 0
 		}
 		lower := strings.ToLower(name)
-		if v, ok := headers[lower]; ok {
-			return v
-		}
+		// Fast path when only canonical lowercase key exists.
+		val, hasLower := headers[lower]
+		count := 0
+		var extras []string
 		for k, v := range headers {
 			if strings.EqualFold(k, name) {
-				return v
+				count++
+				if !hasLower || k != lower {
+					extras = append(extras, v)
+				}
 			}
 		}
-		return ""
+		if count == 0 {
+			return "", 0
+		}
+		if hasLower && len(extras) == 0 {
+			return val, 1
+		}
+		slices.Sort(extras)
+		if hasLower {
+			return val + ", " + strings.Join(extras, ", "), count
+		}
+		return strings.Join(extras, ", "), count
 	}
 
 	host := httpReq.GetHost()
 	if host == "" {
-		host = getHeader(":authority")
+		host, _ = getHeader(":authority")
 	}
 	if host == "" {
-		host = getHeader("host")
+		host, _ = getHeader("host")
 	}
 
-	remoteAddr := ""
+	sourcePeerIP := ""
 	if sock := req.GetAttributes().GetSource().GetAddress().GetSocketAddress(); sock != nil {
-		remoteAddr = sock.GetAddress()
+		sourcePeerIP = sock.GetAddress()
 	}
+
+	xfh, _ := getHeader("x-forwarded-host")
+	xeea, _ := getHeader("x-envoy-external-address")
+	xff, _ := getHeader("x-forwarded-for")
+	authHdr, authCount := getHeader("authorization")
+	apiKeyHdr, apiKeyCount := getHeader("x-api-key")
 
 	checkReq := CheckRequest{
 		Host:                  host,
-		XForwardedHost:        getHeader("x-forwarded-host"),
-		XEnvoyExternalAddress: getHeader("x-envoy-external-address"),
-		XForwardedFor:         getHeader("x-forwarded-for"),
-		RemoteAddr:            remoteAddr,
-		Authorization:         getHeader("authorization"),
-		XAPIKey:               getHeader("x-api-key"),
+		XForwardedHost:        xfh,
+		XEnvoyExternalAddress: xeea,
+		XForwardedFor:         xff,
+		SourcePeerIP:          sourcePeerIP,
+		Authorization:         authHdr,
+		XAPIKey:               apiKeyHdr,
+		InvalidAuthHeaders:    authCount > 1 || apiKeyCount > 1,
 	}
 	if g.Handler.TrustedClientIPHeader != "" {
-		checkReq.TrustedClientIPValue = getHeader(g.Handler.TrustedClientIPHeader)
+		checkReq.TrustedClientIPValue, _ = getHeader(g.Handler.TrustedClientIPHeader)
 	}
 
 	dec := g.Handler.Evaluate(ctx, checkReq)
@@ -108,7 +133,15 @@ func (g *GRPCServer) Check(ctx context.Context, req *authv3.CheckRequest) (*auth
 		}, nil
 	}
 
-	var denyHdrs []*corev3.HeaderValueOption
+	return deniedGRPCResponse(dec), nil
+}
+
+func deniedGRPCResponse(dec Decision) *authv3.CheckResponse {
+	denyHdrs := []*corev3.HeaderValueOption{
+		{
+			Header: &corev3.HeaderValue{Key: "x-content-type-options", Value: "nosniff"},
+		},
+	}
 	if dec.WWWAuthenticate != "" {
 		denyHdrs = append(denyHdrs, &corev3.HeaderValueOption{
 			Header: &corev3.HeaderValue{Key: "www-authenticate", Value: dec.WWWAuthenticate},
@@ -120,6 +153,10 @@ func (g *GRPCServer) Check(ctx context.Context, req *authv3.CheckRequest) (*auth
 			Header: &corev3.HeaderValue{Key: "content-type", Value: "application/json"},
 		})
 		body = dec.JSONBody
+	} else {
+		denyHdrs = append(denyHdrs, &corev3.HeaderValueOption{
+			Header: &corev3.HeaderValue{Key: "content-type", Value: "text/plain; charset=utf-8"},
+		})
 	}
 
 	return &authv3.CheckResponse{
@@ -131,7 +168,7 @@ func (g *GRPCServer) Check(ctx context.Context, req *authv3.CheckRequest) (*auth
 				Body:    body,
 			},
 		},
-	}, nil
+	}
 }
 
 func httpStatusToGRPCCode(status int) codes.Code {

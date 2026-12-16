@@ -257,7 +257,17 @@ func (s *Store) UpsertRoute(u *unstructured.Unstructured) {
 	secretName := strings.TrimSpace(ann[AnnotationSecret])
 	strip := mode == ModeBearer
 	if raw, ok := ann[AnnotationStripAuthorization]; ok {
-		strip = strings.EqualFold(strings.TrimSpace(raw), "true")
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			// Keep mode default when annotation value is empty.
+		case "true":
+			strip = true
+		case "false":
+			strip = false
+		default:
+			slog.Warn("Invalid strip-authorization annotation; keeping safe default",
+				"namespace", ns, "name", name, "value", raw)
+		}
 	}
 
 	rawHosts, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "hostnames")
@@ -454,6 +464,7 @@ func parentRefMatchesAny(pr map[string]any, routeNS string, refs []GatewayRef) b
 }
 
 func extractRouteAcceptance(u *unstructured.Unstructured, routeNS string, refs []GatewayRef) (accepted bool, rejected bool) {
+	routeGen := u.GetGeneration()
 	parents, _, _ := unstructured.NestedSlice(u.Object, "status", "parents")
 	sawMatchingStatus := false
 	for _, raw := range parents {
@@ -475,6 +486,10 @@ func extractRouteAcceptance(u *unstructured.Unstructured, routeNS string, refs [
 			}
 			cType, _, _ := unstructured.NestedString(c, "type")
 			if cType != "Accepted" {
+				continue
+			}
+			if obsGen, hasObsGen, _ := unstructured.NestedInt64(c, "observedGeneration"); hasObsGen && routeGen > 0 && obsGen != routeGen {
+				// Stale status from an earlier spec generation; treat as pending reconciliation.
 				continue
 			}
 			sawMatchingStatus = true
@@ -502,6 +517,7 @@ func (s *Store) UpsertSecret(sec *corev1.Secret) {
 		s.mu.Lock()
 		delete(s.secrets, key)
 		s.mu.Unlock()
+		s.purgeBasicCache(key)
 		return
 	}
 	creds := parseSecretCredentials(sec.Data)
@@ -509,34 +525,57 @@ func (s *Store) UpsertSecret(sec *corev1.Secret) {
 	s.mu.Lock()
 	s.secrets[key] = creds
 	s.mu.Unlock()
+	s.purgeBasicCache(key)
 }
 
 // DeleteSecret removes a Secret from the store.
 func (s *Store) DeleteSecret(ns, name string) {
+	key := ns + "/" + name
 	s.mu.Lock()
-	delete(s.secrets, ns+"/"+name)
+	delete(s.secrets, key)
 	s.mu.Unlock()
+	s.purgeBasicCache(key)
 }
 
 // UpsertAccessPolicy parses and stores an unstructured HTTPAccessPolicy.
-// Any unparseable CIDR, expiresAt, or unknown mode marks the policy DenyAll (fail-closed).
+// Any unparseable field, CIDR, expiresAt, empty target name, or unknown mode marks the policy DenyAll (fail-closed).
 func (s *Store) UpsertAccessPolicy(u *unstructured.Unstructured) {
 	if u == nil {
 		return
 	}
 	ns, name := u.GetNamespace(), u.GetName()
-	mode, _, _ := unstructured.NestedString(u.Object, "spec", "mode")
-	mode = strings.TrimSpace(mode)
 	denyAll := false
+
+	mode, _, modeErr := unstructured.NestedString(u.Object, "spec", "mode")
+	if modeErr != nil {
+		slog.Warn("Failed to parse HTTPAccessPolicy mode; failing closed", "namespace", ns, "name", name, "error", modeErr)
+		denyAll = true
+	}
+	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		mode = AccessModeAllowList
 	} else if mode != AccessModeAllowList && mode != AccessModeDenyOnly {
 		slog.Warn("Invalid HTTPAccessPolicy mode; failing closed", "namespace", ns, "name", name, "mode", mode)
 		denyAll = true
 	}
-	disabled, _, _ := unstructured.NestedBool(u.Object, "spec", "disabled")
-	targetRoutes, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "targetRouteNames")
-	targetSvcs, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "targetServiceNames")
+
+	disabled, _, disabledErr := unstructured.NestedBool(u.Object, "spec", "disabled")
+	if disabledErr != nil {
+		slog.Warn("Failed to parse HTTPAccessPolicy disabled; failing closed", "namespace", ns, "name", name, "error", disabledErr)
+		disabled = false
+		denyAll = true
+	}
+
+	targetRoutes, routesErr := parseNonEmptyStringSlice(u, "targetRouteNames")
+	if routesErr != nil {
+		slog.Warn("Invalid HTTPAccessPolicy targetRouteNames; failing closed", "namespace", ns, "name", name, "error", routesErr)
+		denyAll = true
+	}
+	targetSvcs, svcsErr := parseNonEmptyStringSlice(u, "targetServiceNames")
+	if svcsErr != nil {
+		slog.Warn("Invalid HTTPAccessPolicy targetServiceNames; failing closed", "namespace", ns, "name", name, "error", svcsErr)
+		denyAll = true
+	}
 
 	allowedRules, allowedErr := parseCIDRRules(u, "allowedCIDRs")
 	deniedRules, deniedErr := parseCIDRRules(u, "deniedCIDRs")
@@ -609,10 +648,30 @@ func (s *Store) lookup(host string) (RoutePolicy, []AccessPolicy, SecretCredenti
 //  1. Exact match (foo.dev.example.com)
 //  2. Longest wildcard suffix match (*.dev.example.com before *.example.com)
 //  3. Hostless listener-level default route ("")
+//
+// An unaccepted (pending) more-specific route from another namespace cannot shadow an
+// already Accepted=True wildcard/default route in a different namespace.
 func (s *Store) matchHostLocked(nh string) (RoutePolicy, bool) {
+	var pendingCandidate *RoutePolicy
+	consider := func(pol RoutePolicy) (RoutePolicy, bool) {
+		if pol.Accepted {
+			if pendingCandidate != nil && pendingCandidate.Namespace == pol.Namespace {
+				return *pendingCandidate, true
+			}
+			return pol, true
+		}
+		if pendingCandidate == nil {
+			cp := pol
+			pendingCandidate = &cp
+		}
+		return RoutePolicy{}, false
+	}
+
 	if nh != "" {
 		if pol, ok := s.hostIndex[nh]; ok {
-			return pol, true
+			if win, done := consider(pol); done {
+				return win, true
+			}
 		}
 		// Walk progressively shorter suffixes for wildcard match.
 		// Gateway API *.example.com matches a.example.com and a.b.example.com,
@@ -625,12 +684,19 @@ func (s *Store) matchHostLocked(nh string) (RoutePolicy, bool) {
 			}
 			rest = rest[dot+1:]
 			if pol, ok := s.hostIndex["*."+rest]; ok {
-				return pol, true
+				if win, done := consider(pol); done {
+					return win, true
+				}
 			}
 		}
 	}
 	if pol, ok := s.hostIndex[""]; ok {
-		return pol, true
+		if win, done := consider(pol); done {
+			return win, true
+		}
+	}
+	if pendingCandidate != nil {
+		return *pendingCandidate, true
 	}
 	return RoutePolicy{}, false
 }
@@ -651,6 +717,16 @@ func (s *Store) storeBasicCache(key basicCacheKey, user string) {
 	s.basicCacheMu.Unlock()
 }
 
+func (s *Store) purgeBasicCache(secretKey string) {
+	s.basicCacheMu.Lock()
+	for k := range s.basicCache {
+		if k.secretKey == secretKey {
+			delete(s.basicCache, k)
+		}
+	}
+	s.basicCacheMu.Unlock()
+}
+
 // CheckRequest holds the normalized inputs for a single ext_authz check (HTTP or gRPC).
 type CheckRequest struct {
 	Host                  string
@@ -658,9 +734,13 @@ type CheckRequest struct {
 	XEnvoyExternalAddress string
 	XForwardedFor         string
 	TrustedClientIPValue  string
-	RemoteAddr            string
-	Authorization         string
-	XAPIKey               string
+	// SourcePeerIP is the gateway-verified downstream client peer IP from gRPC
+	// AttributeContext.Source.Address.SocketAddress.Address (never HTTP proxy RemoteAddr).
+	SourcePeerIP string
+	Authorization string
+	XAPIKey       string
+	// InvalidAuthHeaders marks requests carrying multiple Authorization or X-Api-Key headers.
+	InvalidAuthHeaders bool
 }
 
 // Decision represents the outcome of evaluating an ext_authz check.
@@ -700,9 +780,20 @@ type Handler struct {
 	// to trust for client IP extraction. Empty by default (X-Client-IP is NOT trusted).
 	TrustedClientIPHeader string
 
+	// TrustXEnvoyExternalAddress, when true, trusts X-Envoy-External-Address for client IP
+	// extraction. Disabled by default so non-Envoy gateways cannot be bypassed via header spoofing.
+	TrustXEnvoyExternalAddress bool
+
 	// XFFNumTrustedHops is the number of trusted proxies appending to X-Forwarded-For,
-	// extracted right-to-left. Defaults to 1 when <= 0.
+	// extracted right-to-left in HTTP ext_authz. Defaults to 1 when <= 0 unless XFFDisabled is true.
 	XFFNumTrustedHops int
+
+	// XFFDisabled disables X-Forwarded-For client IP extraction entirely (e.g. --xff-num-trusted-hops=0).
+	XFFDisabled bool
+
+	// GRPCTrustXFF, when true, prefers X-Forwarded-For over gRPC AttributeContext.Source.Address.
+	// Disabled by default because gateways populate AttributeContext.Source with the verified peer IP.
+	GRPCTrustXFF bool
 
 	// MaxConcurrentBcrypt bounds concurrent bcrypt verifications to prevent CPU DoS.
 	// Defaults to max(4, runtime.NumCPU()*2) when <= 0.
@@ -732,17 +823,21 @@ func (h *Handler) getBcryptSem() chan struct{} {
 
 func (h *Handler) resolveHost(req CheckRequest) string {
 	if h.TrustXForwardedHost {
-		if xfh := strings.TrimSpace(req.XForwardedHost); xfh != "" {
+		if xfh := lastCSVToken(req.XForwardedHost); xfh != "" {
 			return xfh
 		}
 		return req.Host
 	}
 	host := req.Host
-	if len(h.OwnHosts) > 0 && strings.TrimSpace(req.XForwardedHost) != "" {
-		nh := normalizeHost(host)
-		for _, own := range h.OwnHosts {
-			if nh == normalizeHost(own) {
-				return req.XForwardedHost
+	if len(h.OwnHosts) > 0 {
+		if xfh := lastCSVToken(req.XForwardedHost); xfh != "" {
+			nh := normalizeHost(host)
+			if nh != "" {
+				for _, own := range h.OwnHosts {
+					if nh == normalizeHost(own) {
+						return xfh
+					}
+				}
 			}
 		}
 	}
@@ -758,7 +853,7 @@ func (h *Handler) unknownHostPolicy() string {
 
 // Evaluate runs the full ext_authz policy evaluation and returns a Decision.
 func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
-	if h.Ready != nil && !h.Ready() {
+	if h == nil || h.Store == nil || (h.Ready != nil && !h.Ready()) {
 		return Decision{
 			Allowed:    false,
 			StatusCode: http.StatusServiceUnavailable,
@@ -785,11 +880,7 @@ func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
 
 	// 1. Evaluate IP CIDR access policies before Basic/Bearer auth.
 	if len(accessPolicies) > 0 {
-		hops := h.XFFNumTrustedHops
-		if hops <= 0 {
-			hops = 1
-		}
-		clientIP, ok := extractClientIP(req, h.TrustedClientIPHeader != "", hops)
+		clientIP, ok := h.extractClientIP(req)
 		if !ok || !evaluateIPAccess(clientIP, accessPolicies, h.now()) {
 			return denyIPDecision(pol.Mode == ModeBearer)
 		}
@@ -812,7 +903,11 @@ func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
 
 	switch pol.Mode {
 	case ModeBasic:
-		if !secretFound {
+		if !secretFound || req.InvalidAuthHeaders || len(creds.BasicUsers) == 0 {
+			return denyBasicDecision(realm)
+		}
+		rawUser, rawPass, syntaxOK := parseBasicCredentials(req.Authorization)
+		if !syntaxOK {
 			return denyBasicDecision(realm)
 		}
 		ck := basicCacheKey{
@@ -825,7 +920,7 @@ func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
 			sem := h.getBcryptSem()
 			select {
 			case sem <- struct{}{}:
-				user, ok = verifyBasic(req.Authorization, creds)
+				user, ok = verifyBasicCredentials(rawUser, rawPass, creds)
 				<-sem
 			case <-ctx.Done():
 				return Decision{
@@ -863,7 +958,7 @@ func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
 		}
 
 	case ModeBearer:
-		if !secretFound {
+		if !secretFound || req.InvalidAuthHeaders {
 			return denyBearerDecision()
 		}
 		keyID, ok := verifyBearer(req.Authorization, req.XAPIKey, creds)
@@ -896,18 +991,22 @@ func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
 }
 
 // ServeHTTP evaluates IP access policies and gateway authentication for an incoming HTTP ext_authz check.
+// Note: r.RemoteAddr in HTTP ext_authz is the Gateway proxy pod's TCP socket (not the end-user client),
+// so SourcePeerIP is intentionally left empty here.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	authVals := r.Header.Values("Authorization")
+	apiKeyVals := r.Header.Values("X-Api-Key")
 	req := CheckRequest{
 		Host:                  r.Host,
-		XForwardedHost:        r.Header.Get("X-Forwarded-Host"),
-		XEnvoyExternalAddress: r.Header.Get("X-Envoy-External-Address"),
-		XForwardedFor:         r.Header.Get("X-Forwarded-For"),
-		RemoteAddr:            r.RemoteAddr,
+		XForwardedHost:        joinHeaderValues(r.Header.Values("X-Forwarded-Host")),
+		XEnvoyExternalAddress: joinHeaderValues(r.Header.Values("X-Envoy-External-Address")),
+		XForwardedFor:         joinHeaderValues(r.Header.Values("X-Forwarded-For")),
 		Authorization:         r.Header.Get("Authorization"),
 		XAPIKey:               r.Header.Get("X-Api-Key"),
+		InvalidAuthHeaders:    len(authVals) > 1 || len(apiKeyVals) > 1,
 	}
-	if h.TrustedClientIPHeader != "" {
-		req.TrustedClientIPValue = r.Header.Get(h.TrustedClientIPHeader)
+	if h != nil && h.TrustedClientIPHeader != "" {
+		req.TrustedClientIPValue = joinHeaderValues(r.Header.Values(h.TrustedClientIPHeader))
 	}
 
 	dec := h.Evaluate(r.Context(), req)
@@ -970,31 +1069,65 @@ func evaluateIPAccess(ip netip.Addr, policies []AccessPolicy, now time.Time) boo
 	return true
 }
 
-func extractClientIP(req CheckRequest, useTrustedHeader bool, xffHops int) (netip.Addr, bool) {
-	if useTrustedHeader {
-		if addr, ok := parseSingleIP(req.TrustedClientIPValue); ok {
-			return addr, true
+func (h *Handler) extractClientIP(req CheckRequest) (netip.Addr, bool) {
+	if h.TrustedClientIPHeader != "" {
+		if strings.TrimSpace(req.TrustedClientIPValue) != "" {
+			return parseSingleIP(req.TrustedClientIPValue)
+		}
+		if strings.TrimSpace(req.SourcePeerIP) != "" {
+			return parseSingleIP(req.SourcePeerIP)
+		}
+		return netip.Addr{}, false
+	}
+	if h.TrustXEnvoyExternalAddress {
+		if strings.TrimSpace(req.XEnvoyExternalAddress) != "" {
+			return parseSingleIP(req.XEnvoyExternalAddress)
 		}
 	}
-	if addr, ok := parseSingleIP(req.XEnvoyExternalAddress); ok {
-		return addr, true
+	if strings.TrimSpace(req.SourcePeerIP) != "" && !h.GRPCTrustXFF {
+		return parseSingleIP(req.SourcePeerIP)
 	}
-	if xff := strings.TrimSpace(req.XForwardedFor); xff != "" {
-		parts := strings.Split(xff, ",")
-		if xffHops <= 0 {
-			xffHops = 1
-		}
-		idx := len(parts) - xffHops
-		if idx >= 0 && idx < len(parts) {
-			if addr, ok := parseSingleIP(parts[idx]); ok {
-				return addr, true
+	if !h.XFFDisabled {
+		if xff := strings.TrimSpace(req.XForwardedFor); xff != "" {
+			parts := strings.Split(xff, ",")
+			hops := h.XFFNumTrustedHops
+			if hops <= 0 {
+				hops = 1
 			}
+			idx := len(parts) - hops
+			if idx >= 0 && idx < len(parts) {
+				if addr, ok := parseSingleIP(parts[idx]); ok {
+					return addr, true
+				}
+			}
+			return netip.Addr{}, false
 		}
 	}
-	if addr, ok := parseSingleIP(req.RemoteAddr); ok {
-		return addr, true
+	if strings.TrimSpace(req.SourcePeerIP) != "" {
+		return parseSingleIP(req.SourcePeerIP)
 	}
 	return netip.Addr{}, false
+}
+
+func joinHeaderValues(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	if len(vals) == 1 {
+		return vals[0]
+	}
+	return strings.Join(vals, ", ")
+}
+
+func lastCSVToken(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(raw, ','); idx >= 0 {
+		return strings.TrimSpace(raw[idx+1:])
+	}
+	return raw
 }
 
 func parseSingleIP(raw string) (netip.Addr, bool) {
@@ -1052,20 +1185,24 @@ func constantTimeEqual(a, b []byte) bool {
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
-func verifyBasic(authHeader string, creds SecretCredentials) (string, bool) {
-	if len(creds.BasicUsers) == 0 {
-		return "", false
-	}
+func parseBasicCredentials(authHeader string) (string, string, bool) {
 	const prefix = "Basic "
 	if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
-		return "", false
+		return "", "", false
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(authHeader[len(prefix):]))
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	user, pass, ok := strings.Cut(string(decoded), ":")
-	if !ok || user == "" {
+	if !ok || user == "" || hasControlChars(user) {
+		return "", "", false
+	}
+	return user, pass, true
+}
+
+func verifyBasicCredentials(user, pass string, creds SecretCredentials) (string, bool) {
+	if len(creds.BasicUsers) == 0 {
 		return "", false
 	}
 	entry, exists := creds.BasicUsers[user]
@@ -1116,6 +1253,7 @@ func verifyBearer(authHeader, apiKeyHeader string, creds SecretCredentials) (str
 }
 
 func extractBackendServices(u *unstructured.Unstructured) []string {
+	routeNS := u.GetNamespace()
 	rules, _, _ := unstructured.NestedSlice(u.Object, "spec", "rules")
 	var out []string
 	for _, rawRule := range rules {
@@ -1129,11 +1267,22 @@ func extractBackendServices(u *unstructured.Unstructured) []string {
 			if !ok {
 				continue
 			}
-			kind, _, _ := unstructured.NestedString(ref, "kind")
-			if kind != "" && kind != "Service" {
+			group, _, err := unstructured.NestedString(ref, "group")
+			if err != nil || (group != "" && group != "core") {
 				continue
 			}
-			name, _, _ := unstructured.NestedString(ref, "name")
+			kind, _, err := unstructured.NestedString(ref, "kind")
+			if err != nil || (kind != "" && kind != "Service") {
+				continue
+			}
+			refNS, _, err := unstructured.NestedString(ref, "namespace")
+			if err != nil || (refNS != "" && refNS != routeNS) {
+				continue
+			}
+			name, _, err := unstructured.NestedString(ref, "name")
+			if err != nil {
+				continue
+			}
 			name = strings.TrimSpace(name)
 			if name != "" && !slices.Contains(out, name) {
 				out = append(out, name)
@@ -1143,21 +1292,52 @@ func extractBackendServices(u *unstructured.Unstructured) []string {
 	return out
 }
 
+func parseNonEmptyStringSlice(u *unstructured.Unstructured, field string) ([]string, error) {
+	items, found, err := unstructured.NestedStringSlice(u.Object, "spec", field)
+	if err != nil {
+		return nil, err
+	}
+	if !found || len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(items))
+	for i, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%s[%d]: must not be empty", field, i)
+		}
+		if !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out, nil
+}
+
 func parseCIDRRules(u *unstructured.Unstructured, field string) ([]CIDRRule, error) {
-	items, _, _ := unstructured.NestedSlice(u.Object, "spec", field)
+	items, _, err := unstructured.NestedSlice(u.Object, "spec", field)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]CIDRRule, 0, len(items))
 	for i, raw := range items {
 		m, ok := raw.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("%s[%d]: expected object", field, i)
 		}
-		cidrStr, _, _ := unstructured.NestedString(m, "cidr")
+		cidrStr, _, err := unstructured.NestedString(m, "cidr")
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d].cidr: %w", field, i, err)
+		}
 		prefix, err := parsePrefixOrAddr(cidrStr)
 		if err != nil {
 			return nil, fmt.Errorf("%s[%d].cidr %q: %w", field, i, cidrStr, err)
 		}
 		rule := CIDRRule{Prefix: prefix}
-		if expStr, _, _ := unstructured.NestedString(m, "expiresAt"); strings.TrimSpace(expStr) != "" {
+		expStr, _, err := unstructured.NestedString(m, "expiresAt")
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d].expiresAt: %w", field, i, err)
+		}
+		if strings.TrimSpace(expStr) != "" {
 			t, err := time.Parse(time.RFC3339, strings.TrimSpace(expStr))
 			if err != nil {
 				return nil, fmt.Errorf("%s[%d].expiresAt %q: %w", field, i, expStr, err)
@@ -1196,7 +1376,9 @@ func parseSecretCredentials(data map[string][]byte) SecretCredentials {
 				continue
 			}
 			user, hash, ok := strings.Cut(line, ":")
-			if !ok || user == "" || hash == "" {
+			user = strings.TrimSpace(user)
+			hash = strings.TrimSpace(hash)
+			if !ok || user == "" || hash == "" || hasControlChars(user) {
 				continue
 			}
 			if strings.HasPrefix(hash, "$2a$") || strings.HasPrefix(hash, "$2b$") || strings.HasPrefix(hash, "$2y$") {
@@ -1206,9 +1388,11 @@ func parseSecretCredentials(data map[string][]byte) SecretCredentials {
 			}
 		}
 	}
-	if u := strings.TrimSpace(string(data["username"])); u != "" && len(data["password"]) > 0 {
+	if u := strings.TrimSpace(string(data["username"])); u != "" && !hasControlChars(u) && len(data["password"]) > 0 {
 		if _, exists := out.BasicUsers[u]; !exists {
-			out.BasicUsers[u] = basicEntry{plaintext: []byte(strings.TrimRight(string(data["password"]), "\r\n"))}
+			if pw := strings.TrimRight(string(data["password"]), "\r\n"); pw != "" {
+				out.BasicUsers[u] = basicEntry{plaintext: []byte(pw)}
+			}
 		}
 	}
 	if raw := strings.TrimSpace(string(data["tokens"])); raw != "" {
@@ -1217,8 +1401,13 @@ func parseSecretCredentials(data map[string][]byte) SecretCredentials {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			if id, tok, ok := strings.Cut(line, ":"); ok && tok != "" {
-				out.BearerKeys = append(out.BearerKeys, bearerEntry{keyID: strings.TrimSpace(id), token: []byte(strings.TrimSpace(tok))})
+			if id, tok, ok := strings.Cut(line, ":"); ok {
+				id = strings.TrimSpace(id)
+				tok = strings.TrimSpace(tok)
+				if id == "" || tok == "" || hasControlChars(id) {
+					continue
+				}
+				out.BearerKeys = append(out.BearerKeys, bearerEntry{keyID: id, token: []byte(tok)})
 			} else {
 				out.BearerKeys = append(out.BearerKeys, bearerEntry{keyID: "default", token: []byte(line)})
 			}
@@ -1239,13 +1428,19 @@ func parseSecretCredentials(data map[string][]byte) SecretCredentials {
 	return out
 }
 
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeHost(raw string) string {
 	h := strings.TrimSpace(raw)
 	if h == "" {
 		return ""
-	}
-	if first, _, ok := strings.Cut(h, ","); ok {
-		h = strings.TrimSpace(first)
 	}
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
@@ -1253,5 +1448,20 @@ func normalizeHost(raw string) string {
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
 		h = h[1 : len(h)-1]
 	}
-	return strings.ToLower(strings.TrimRight(h, "."))
+	h = strings.ToLower(strings.TrimRight(h, "."))
+	if h == "" {
+		return ""
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c <= 0x20 || c >= 0x7f || c == ',' || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return ""
+		}
+	}
+	if strings.Contains(h, ":") {
+		if _, err := netip.ParseAddr(h); err != nil {
+			return ""
+		}
+	}
+	return h
 }
