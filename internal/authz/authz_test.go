@@ -384,12 +384,54 @@ func TestHTTPAccessPolicyIPControlAndHardening(t *testing.T) {
 		t.Fatalf("rightmost XFF allowed CIDR got %d, want 200", rec.Code)
 	}
 
-	// X-Envoy-External-Address takes precedence over XFF.
+	// Spoofed X-Envoy-External-Address MUST be ignored by default unless TrustXEnvoyExternalAddress is set.
+	reqEnvoySpoof := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqEnvoySpoof.Header.Set("X-Envoy-External-Address", "198.51.100.6")
+	reqEnvoySpoof.Header.Set("X-Forwarded-For", "10.0.0.1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqEnvoySpoof)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("spoofed X-Envoy-External-Address got %d, want 403", rec.Code)
+	}
+
+	// Multiple X-Forwarded-For header lines must be combined (attacker first line must NOT win).
+	reqMultiXFF := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
+	reqMultiXFF.Header.Add("X-Forwarded-For", "203.0.113.10")
+	reqMultiXFF.Header.Add("X-Forwarded-For", "10.0.0.1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqMultiXFF)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("multi-header spoofed X-Forwarded-For got %d, want 403", rec.Code)
+	}
+
+	// Malformed XFF in HTTP ext_authz must fail closed (must NOT fall back to proxy r.RemoteAddr!).
+	store.UpsertAccessPolicy(makeAccessPolicy("team-b", "allow-httptest-proxy-ip", map[string]any{
+		"mode": "AllowList",
+		"allowedCIDRs": []any{
+			map[string]any{"cidr": "192.0.2.0/24"}, // httptest.NewRequest default RemoteAddr 192.0.2.1:1234
+		},
+	}))
+	reqBadXFF := httptest.NewRequest(http.MethodGet, "http://c.example.com/", nil)
+	reqBadXFF.Header.Set("X-Forwarded-For", "not-an-ip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqBadXFF)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("malformed XFF fell back to proxy r.RemoteAddr: got %d, want 403", rec.Code)
+	}
+
+	// When TrustXEnvoyExternalAddress is explicitly enabled, X-Envoy-External-Address takes precedence over XFF.
+	hEnvoy := &Handler{
+		Store:                      store,
+		Realm:                      "Gateway",
+		Now:                        func() time.Time { return now },
+		TrustXEnvoyExternalAddress: true,
+		XFFNumTrustedHops:          1,
+	}
 	reqEnvoy := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
 	reqEnvoy.Header.Set("X-Envoy-External-Address", "198.51.100.6")
 	reqEnvoy.Header.Set("X-Forwarded-For", "10.0.0.1")
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, reqEnvoy)
+	hEnvoy.ServeHTTP(rec, reqEnvoy)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("X-Envoy-External-Address active CIDR got %d, want 200", rec.Code)
 	}
@@ -398,7 +440,7 @@ func TestHTTPAccessPolicyIPControlAndHardening(t *testing.T) {
 	reqDeny := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
 	reqDeny.Header.Set("X-Envoy-External-Address", "203.0.113.99")
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, reqDeny)
+	hEnvoy.ServeHTTP(rec, reqDeny)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("denied CIDR got %d, want 403", rec.Code)
 	}
@@ -407,7 +449,7 @@ func TestHTTPAccessPolicyIPControlAndHardening(t *testing.T) {
 	reqExp := httptest.NewRequest(http.MethodGet, "http://a.example.com/", nil)
 	reqExp.Header.Set("X-Envoy-External-Address", "198.51.100.5")
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, reqExp)
+	hEnvoy.ServeHTTP(rec, reqExp)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expired allow CIDR got %d, want 403", rec.Code)
 	}
@@ -597,6 +639,17 @@ func TestGRPCExtAuthzV3StripAuthorization(t *testing.T) {
 		t.Fatalf("strip-off should not remove authorization: %v", resp.GetOkResponse().GetHeadersToRemove())
 	}
 
+	// 2b. Empty strip-authorization="" on bearer route keeps safe default (true).
+	emptyStrip := makeRoute("default", "strip-empty", "emptystrip.example.com", "svc", "bearer", "tok")
+	annEmpty := emptyStrip.GetAnnotations()
+	annEmpty[AnnotationStripAuthorization] = ""
+	emptyStrip.SetAnnotations(annEmpty)
+	store.UpsertRoute(emptyStrip)
+	resp, err = srv.Check(context.Background(), makeCheck("emptystrip.example.com", "Bearer super-secret"))
+	if err != nil || !slices.Contains(resp.GetOkResponse().GetHeadersToRemove(), "authorization") {
+		t.Fatalf("empty strip-authorization should still strip authorization on bearer route: err=%v remove=%v", err, resp.GetOkResponse().GetHeadersToRemove())
+	}
+
 	// 3. Public route strips all X-Auth-* headers.
 	resp, err = srv.Check(context.Background(), makeCheck("pub.example.com", ""))
 	if err != nil {
@@ -642,5 +695,238 @@ func TestBcryptConcurrencyLimit(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("saturated bcrypt semaphore got %d, want 429", rec.Code)
+	}
+
+	// Unauthenticated/missing Authorization header MUST still get 401 Basic prompt even when bcrypt semaphore is saturated.
+	reqNoAuth := httptest.NewRequest(http.MethodGet, "http://b.example.com/", nil)
+	recNoAuth := httptest.NewRecorder()
+	h.ServeHTTP(recNoAuth, reqNoAuth)
+	if recNoAuth.Code != http.StatusUnauthorized || !strings.Contains(recNoAuth.Header().Get("WWW-Authenticate"), "Basic") {
+		t.Fatalf("missing auth under saturated bcrypt got %d (%q), want 401 Basic", recNoAuth.Code, recNoAuth.Header().Get("WWW-Authenticate"))
+	}
+}
+
+func TestSecurityRegressionsGRPCIPRouteGenerationAndScoping(t *testing.T) {
+	refs, _ := ParseGatewayRefs("gateway-system/shared")
+	store := NewStoreWithOptions(StoreOptions{GatewayRefs: refs})
+	h := &Handler{Store: store, Realm: "Gateway"}
+	grpcSrv := &GRPCServer{Handler: h}
+
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "sec-a", ResourceVersion: "1"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"username": []byte("alice"), "password": []byte("pass1")},
+	})
+
+	// 1. Stale observedGeneration route hijack prevention:
+	// Victim owns accepted private route created on Jan 2.
+	victim := withParentStatus(makeRoute("team-a", "priv", "priv.dev.example.com", "svc-a", "basic", "sec-a"), "gateway-system", "shared", "True")
+	victim.SetGeneration(1)
+	_ = unstructured.SetNestedField(victim.Object, int64(1), "status", "parents") // replaced cleanly below
+	victim = withParentStatus(makeRoute("team-a", "priv", "priv.dev.example.com", "svc-a", "basic", "sec-a"), "gateway-system", "shared", "True")
+	victim.SetGeneration(1)
+	parents, _, _ := unstructured.NestedSlice(victim.Object, "status", "parents")
+	pm := parents[0].(map[string]any)
+	conds, _, _ := unstructured.NestedSlice(pm, "conditions")
+	conds[0].(map[string]any)["observedGeneration"] = int64(1)
+	_ = unstructured.SetNestedSlice(pm, conds, "conditions")
+	_ = unstructured.SetNestedSlice(victim.Object, parents, "status", "parents")
+	victim.SetCreationTimestamp(metav1.NewTime(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)))
+	store.UpsertRoute(victim)
+
+	// Attacker owns an OLDER route (created Jan 1, Accepted at generation 1) and patches it (generation 2)
+	// to victim's hostname without auth before the Gateway controller updates status.
+	attacker := withParentStatus(makeRoute("team-b", "older", "priv.dev.example.com", "svc-b", "", ""), "gateway-system", "shared", "True")
+	attacker.SetGeneration(2)
+	aParents, _, _ := unstructured.NestedSlice(attacker.Object, "status", "parents")
+	aPM := aParents[0].(map[string]any)
+	aConds, _, _ := unstructured.NestedSlice(aPM, "conditions")
+	aConds[0].(map[string]any)["observedGeneration"] = int64(1) // stale!
+	_ = unstructured.SetNestedSlice(aPM, aConds, "conditions")
+	_ = unstructured.SetNestedSlice(attacker.Object, aParents, "status", "parents")
+	attacker.SetCreationTimestamp(metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
+	store.UpsertRoute(attacker)
+
+	req := httptest.NewRequest(http.MethodGet, "http://priv.dev.example.com/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale observedGeneration route hijacked victim route: got %d, want 401", rec.Code)
+	}
+
+	// 2. Pending exact route in team-b must NOT shadow Accepted wildcard route in team-a.
+	wildVictim := withParentStatus(makeRoute("team-a", "wild", "*.team-a.example.com", "svc-a", "basic", "sec-a"), "gateway-system", "shared", "True")
+	store.UpsertRoute(wildVictim)
+	pendingHijack := withParentStatus(makeRoute("team-b", "pending-exact", "api.team-a.example.com", "svc-b", "", ""), "gateway-system", "shared", "")
+	store.UpsertRoute(pendingHijack)
+
+	reqWild := httptest.NewRequest(http.MethodGet, "http://api.team-a.example.com/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqWild)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("pending cross-namespace exact route shadowed accepted wildcard: got %d, want 401", rec.Code)
+	}
+
+	// 3. gRPC ext_authz v3 MUST use AttributeContext.Source.Address and ignore spoofed X-Forwarded-For / X-Envoy-External-Address.
+	pubRoute := withParentStatus(makeRoute("team-a", "ip-guarded", "ip.dev.example.com", "svc-local", "", ""), "gateway-system", "shared", "True")
+	store.UpsertRoute(pubRoute)
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "allow-office", map[string]any{
+		"mode": "AllowList",
+		"allowedCIDRs": []any{
+			map[string]any{"cidr": "203.0.113.0/24"},
+		},
+	}))
+
+	grpcSpoofReq := &authv3.CheckRequest{
+		Attributes: &authv3.AttributeContext{
+			Request: &authv3.AttributeContext_Request{
+				Http: &authv3.AttributeContext_HttpRequest{
+					Host: "ip.dev.example.com",
+					Headers: map[string]string{
+						"x-forwarded-for":          "203.0.113.10",
+						"x-envoy-external-address": "203.0.113.10",
+					},
+				},
+			},
+			Source: &authv3.AttributeContext_Peer{
+				Address: &corev3.Address{
+					Address: &corev3.Address_SocketAddress{
+						SocketAddress: &corev3.SocketAddress{Address: "198.51.100.77"},
+					},
+				},
+			},
+		},
+	}
+	gResp, err := grpcSrv.Check(context.Background(), grpcSpoofReq)
+	if err != nil {
+		t.Fatalf("gRPC Check: %v", err)
+	}
+	if gResp.GetStatus().GetCode() != int32(codes.PermissionDenied) {
+		t.Fatalf("gRPC spoofed XFF/X-Envoy-External-Address bypassed IP policy: code=%d, want PermissionDenied", gResp.GetStatus().GetCode())
+	}
+
+	// Real allowed Source.Address succeeds in gRPC.
+	grpcSpoofReq.Attributes.Source.Address.GetSocketAddress().Address = "203.0.113.42"
+	gResp, err = grpcSrv.Check(context.Background(), grpcSpoofReq)
+	if err != nil || gResp.GetStatus().GetCode() != int32(codes.OK) {
+		t.Fatalf("gRPC allowed Source.Address failed: err=%v code=%v", err, gResp.GetStatus().GetCode())
+	}
+
+	// 4. Cross-namespace backendRef must NOT match same-namespace targetServiceNames, and empty targetRouteNames[""] must fail closed.
+	crossNSRoute := withParentStatus(makeRoute("team-a", "cross-svc", "wake.dev.example.com", "devbox-wake", "", ""), "gateway-system", "shared", "True")
+	_ = unstructured.SetNestedSlice(crossNSRoute.Object, []any{
+		map[string]any{
+			"backendRefs": []any{
+				map[string]any{"name": "devbox-wake", "namespace": "devbox-system", "port": int64(8082)},
+			},
+		},
+	}, "spec", "rules")
+	store.UpsertRoute(crossNSRoute)
+	store.DeleteAccessPolicy("team-a", "allow-office")
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "deny-local-wake-only", map[string]any{
+		"mode":               "DenyOnly",
+		"targetServiceNames": []any{"devbox-wake"},
+		"deniedCIDRs":        []any{map[string]any{"cidr": "0.0.0.0/0"}},
+	}))
+	// Cross-namespace service devbox-system/devbox-wake is not team-a/devbox-wake, so policy does not match.
+	gResp, _ = grpcSrv.Check(context.Background(), &authv3.CheckRequest{
+		Attributes: &authv3.AttributeContext{
+			Request: &authv3.AttributeContext_Request{
+				Http: &authv3.AttributeContext_HttpRequest{Host: "wake.dev.example.com"},
+			},
+			Source: &authv3.AttributeContext_Peer{
+				Address: &corev3.Address{
+					Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{Address: "203.0.113.42"}},
+				},
+			},
+		},
+	})
+	if gResp.GetStatus().GetCode() != int32(codes.OK) {
+		t.Fatalf("cross-namespace backendRef matched local targetServiceNames: code=%d, want OK", gResp.GetStatus().GetCode())
+	}
+
+	// Empty string in targetRouteNames fails closed (DenyAll) when matching route via malformed spec.
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "empty-target-fail-closed", map[string]any{
+		"mode":             "AllowList",
+		"targetRouteNames": []any{"cross-svc", ""},
+		"allowedCIDRs":     []any{map[string]any{"cidr": "0.0.0.0/0"}},
+	}))
+	gResp, _ = grpcSrv.Check(context.Background(), &authv3.CheckRequest{
+		Attributes: &authv3.AttributeContext{
+			Request: &authv3.AttributeContext_Request{
+				Http: &authv3.AttributeContext_HttpRequest{Host: "wake.dev.example.com"},
+			},
+			Source: &authv3.AttributeContext_Peer{
+				Address: &corev3.Address{
+					Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{Address: "203.0.113.42"}},
+				},
+			},
+		},
+	})
+	if gResp.GetStatus().GetCode() != int32(codes.PermissionDenied) {
+		t.Fatalf("empty targetRouteNames entry must fail closed: code=%d, want PermissionDenied", gResp.GetStatus().GetCode())
+	}
+	store.DeleteAccessPolicy("team-a", "empty-target-fail-closed")
+
+	// 5. Host comma-injection, X-Forwarded-Host rightmost hop, dual Authorization rejection, and basicCache purge on Secret update.
+	if got := normalizeHost("pub.example.com, priv.example.com"); got != "" {
+		t.Fatalf("normalizeHost with comma = %q, want empty (fail-closed)", got)
+	}
+	hXFH := &Handler{Store: store, TrustXForwardedHost: true}
+	reqXFH := httptest.NewRequest(http.MethodGet, "http://gateway-authz:8080/", nil)
+	reqXFH.Header.Add("X-Forwarded-Host", "wake.dev.example.com")
+	reqXFH.Header.Add("X-Forwarded-Host", "priv.dev.example.com")
+	rec = httptest.NewRecorder()
+	hXFH.ServeHTTP(rec, reqXFH)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("appended X-Forwarded-Host allowed leftmost spoofed host: got %d, want 401", rec.Code)
+	}
+
+	// Dual Authorization headers must be rejected.
+	goodAlice := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:pass1"))
+	reqDual := httptest.NewRequest(http.MethodGet, "http://priv.dev.example.com/", nil)
+	reqDual.Header.Add("Authorization", goodAlice)
+	reqDual.Header.Add("Authorization", "Bearer smuggled")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqDual)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("dual Authorization headers got %d, want 401", rec.Code)
+	}
+
+	// Populate basicCache with empty ResourceVersion, then rotate password with empty ResourceVersion -> cache must be purged!
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "sec-a"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"username": []byte("alice"), "password": []byte("pass1")},
+	})
+	reqAlice := httptest.NewRequest(http.MethodGet, "http://priv.dev.example.com/", nil)
+	reqAlice.Header.Set("Authorization", goodAlice)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqAlice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid alice auth got %d, want 200", rec.Code)
+	}
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "sec-a"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"username": []byte("alice"), "password": []byte("pass2-rotated")},
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqAlice)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale basicCache entry survived Secret rotation: got %d, want 401", rec.Code)
+	}
+
+	// 6. Control characters in Secret username or keyID and empty keyID ":token" must be rejected.
+	badCreds := parseSecretCredentials(map[string][]byte{
+		"username": []byte("evil\r\nX-Admin: 1"),
+		"password": []byte("pw"),
+		"tokens":   []byte(":empty-id-tok\nbad\x00id:tok1\ngood-id:tok2\n"),
+	})
+	if len(badCreds.BasicUsers) != 0 {
+		t.Fatalf("username with CRLF must be rejected, got %v", badCreds.BasicUsers)
+	}
+	if len(badCreds.BearerKeys) != 1 || badCreds.BearerKeys[0].keyID != "good-id" {
+		t.Fatalf("BearerKeys filtering failed, got %+v", badCreds.BearerKeys)
 	}
 }

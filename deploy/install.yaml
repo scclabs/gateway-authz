@@ -50,13 +50,22 @@ spec:
         app.kubernetes.io/name: gateway-authz
     spec:
       serviceAccountName: gateway-authz
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: gateway-authz
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: gateway-authz
-          image: ghcr.io/scclabs/gateway-authz:0.2.0
+          image: ghcr.io/scclabs/gateway-authz:0.2.1
           imagePullPolicy: IfNotPresent
           args:
             - --listen=:8080
@@ -111,3 +120,16 @@ spec:
       port: 9001
       targetPort: grpc
       appProtocol: grpc
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway-authz
+  namespace: gateway-system
+  labels:
+    app.kubernetes.io/name: gateway-authz
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway-authz

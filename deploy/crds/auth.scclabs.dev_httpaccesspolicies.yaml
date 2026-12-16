@@ -56,11 +56,13 @@ spec:
                   description: Restricts this policy to specific HTTPRoute/GRPCRoute names in this namespace. Empty (with empty targetServiceNames) applies to the entire namespace.
                   items:
                     type: string
+                    minLength: 1
                 targetServiceNames:
                   type: array
                   description: Restricts this policy to routes targeting specific backend Service names in this namespace.
                   items:
                     type: string
+                    minLength: 1
                 allowedCIDRs:
                   type: array
                   description: Client IPv4/IPv6 CIDR entries allowed when mode is AllowList. Expired entries are ignored automatically.
@@ -71,6 +73,7 @@ spec:
                     properties:
                       cidr:
                         type: string
+                        minLength: 1
                       comment:
                         type: string
                       expiresAt:
@@ -86,6 +89,7 @@ spec:
                     properties:
                       cidr:
                         type: string
+                        minLength: 1
                       comment:
                         type: string
                       expiresAt:
