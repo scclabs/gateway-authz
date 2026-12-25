@@ -7,6 +7,25 @@ Gateway-agnostic Envoy gRPC v3 (`:9001`) and HTTP (`:8080`) `ext_authz` service 
 
 Works identically with **agentgateway**, **Istio**, and **Envoy Gateway**: attach one `ext_authz` policy at the `Gateway` level (gRPC `ext_authz` v3 on port `9001` is recommended so `auth.scclabs.dev/strip-authorization` natively removes `Authorization` / `X-Api-Key` headers before forwarding upstream).
 
+## Installation (Helm)
+
+```bash
+helm upgrade --install gateway-authz oci://ghcr.io/scclabs/charts/gateway-authz \
+  --version 0.3.0 \
+  --namespace gateway-system \
+  --create-namespace
+```
+
+To install from a local checkout:
+
+```bash
+helm upgrade --install gateway-authz ./charts/gateway-authz \
+  --namespace gateway-system \
+  --create-namespace
+```
+
+Raw manifests are also available under `deploy/crds/auth.scclabs.dev_httpaccesspolicies.yaml` and `deploy/install.yaml`.
+
 ## Per-Route Auth Annotations
 
 | Annotation | Values | Description |

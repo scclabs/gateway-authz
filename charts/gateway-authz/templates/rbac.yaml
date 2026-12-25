@@ -1,0 +1,33 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "gateway-authz.fullname" . }}
+  labels:
+    {{- include "gateway-authz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes", "grpcroutes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["auth.scclabs.dev"]
+    resources: ["httpaccesspolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "gateway-authz.fullname" . }}
+  labels:
+    {{- include "gateway-authz.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "gateway-authz.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "gateway-authz.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

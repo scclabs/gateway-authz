@@ -1,0 +1,26 @@
+apiVersion: v2
+name: gateway-authz
+description: >-
+  Gateway-agnostic Envoy gRPC v3 and HTTP ext_authz service for Kubernetes
+  Gateway API (HTTPRoute/GRPCRoute) with per-route Basic/Bearer authentication
+  and HTTPAccessPolicy IP CIDR access control.
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+kubeVersion: ">=1.28.0-0"
+keywords:
+  - gateway-api
+  - ext-authz
+  - envoy
+  - authz
+  - http-access-policy
+  - multi-tenant
+home: https://github.com/scclabs/gateway-authz
+sources:
+  - https://github.com/scclabs/gateway-authz
+maintainers:
+  - name: scclabs
+    url: https://github.com/scclabs
+annotations:
+  auth.scclabs.dev/api-group: auth.scclabs.dev
+  org.opencontainers.image.source: https://github.com/scclabs/gateway-authz

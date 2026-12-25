@@ -17,8 +17,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+      - uses: azure/setup-helm@v4
       - run: go test -v -race ./...
       - run: go vet ./...
+      - run: |
+          helm lint charts/gateway-authz
+          helm template gateway-authz charts/gateway-authz -n gateway-system >/dev/null
+          helm template gateway-authz charts/gateway-authz -n gateway-system --set crds.install=false --set config.grpcEnabled=false >/dev/null
 
   publish:
     needs: test
@@ -44,7 +49,6 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern=v{{version}}
             type=sha,prefix=sha-
-            type=raw,value=0.2.2,enable={{is_default_branch}}
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/build-push-action@v6
         with:
@@ -53,3 +57,44 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  publish-chart:
+    needs: [test, publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Validate tag matches Chart.yaml
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "Tag $REF_NAME is not a valid SemVer vX.Y.Z tag" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          chart_ver="$(awk '$1 == "version:" { gsub(/"/, "", $2); print $2; exit }' charts/gateway-authz/Chart.yaml)"
+          app_ver="$(awk '$1 == "appVersion:" { gsub(/"/, "", $2); print $2; exit }' charts/gateway-authz/Chart.yaml)"
+          if [[ "$version" != "$chart_ver" || "$version" != "$app_ver" ]]; then
+            echo "Tag version ($version) must match Chart.yaml version ($chart_ver) and appVersion ($app_ver)" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Package and push OCI Helm chart
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          helm package charts/gateway-authz \
+            --version "$VERSION" \
+            --app-version "$VERSION" \
+            --destination dist
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            helm registry login ghcr.io \
+              --username "${{ github.actor }}" --password-stdin
+          helm push "dist/gateway-authz-${VERSION}.tgz" oci://ghcr.io/scclabs/charts

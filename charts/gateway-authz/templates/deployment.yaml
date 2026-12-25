@@ -1,0 +1,138 @@
+{{- $fullname := include "gateway-authz.fullname" . }}
+{{- $tag := default .Chart.AppVersion .Values.image.tag }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "gateway-authz.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "gateway-authz.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gateway-authz.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "gateway-authz.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "gateway-authz.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway-authz
+          image: {{ printf "%s:%s" .Values.image.repository $tag | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - {{ printf "--listen=:%d" (int .Values.ports.http) | quote }}
+            {{- if .Values.config.grpcEnabled }}
+            - {{ printf "--grpc-listen=:%d" (int .Values.ports.grpc) | quote }}
+            {{- else }}
+            - "--grpc-listen="
+            {{- end }}
+            - {{ printf "--health-listen=:%d" (int .Values.ports.health) | quote }}
+            - {{ printf "--realm=%s" .Values.config.realm | quote }}
+            {{- if .Values.config.resyncPeriod }}
+            - {{ printf "--resync-period=%s" .Values.config.resyncPeriod | quote }}
+            {{- end }}
+            {{- if .Values.config.gatewayRefs }}
+            - {{ printf "--gateway-refs=%s" (join "," .Values.config.gatewayRefs) | quote }}
+            {{- end }}
+            - {{ printf "--unknown-host-policy=%s" .Values.config.unknownHostPolicy | quote }}
+            {{- if .Values.config.trustXForwardedHost }}
+            - "--trust-x-forwarded-host=true"
+            {{- end }}
+            {{- if .Values.config.ownHosts }}
+            - {{ printf "--own-hosts=%s" (join "," .Values.config.ownHosts) | quote }}
+            {{- end }}
+            {{- if .Values.config.trustedClientIPHeader }}
+            - {{ printf "--trusted-client-ip-header=%s" .Values.config.trustedClientIPHeader | quote }}
+            {{- end }}
+            {{- if .Values.config.trustXEnvoyExternalAddress }}
+            - "--trust-x-envoy-external-address=true"
+            {{- end }}
+            - {{ printf "--xff-num-trusted-hops=%d" (int .Values.config.xffNumTrustedHops) | quote }}
+            {{- if .Values.config.grpcTrustXFF }}
+            - "--grpc-trust-xff=true"
+            {{- end }}
+            {{- if .Values.config.secretLabelSelector }}
+            - {{ printf "--secret-label-selector=%s" .Values.config.secretLabelSelector | quote }}
+            {{- end }}
+            {{- if gt (int .Values.config.maxConcurrentBcrypt) 0 }}
+            - {{ printf "--max-concurrent-bcrypt=%d" (int .Values.config.maxConcurrentBcrypt) | quote }}
+            {{- end }}
+            {{- if .Values.config.shutdownDelay }}
+            - {{ printf "--shutdown-delay=%s" .Values.config.shutdownDelay | quote }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.ports.http }}
+              protocol: TCP
+            {{- if .Values.config.grpcEnabled }}
+            - name: grpc
+              containerPort: {{ .Values.ports.grpc }}
+              protocol: TCP
+            {{- end }}
+            - name: health
+              containerPort: {{ .Values.ports.health }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}

@@ -1,0 +1,10 @@
+gateway-authz {{ .Chart.Version }} deployed to namespace {{ .Release.Namespace }}.
+
+Service endpoints:
+  - HTTP ext_authz:    http://{{ include "gateway-authz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.httpPort }}
+{{- if .Values.config.grpcEnabled }}
+  - gRPC ext_authz v3: {{ include "gateway-authz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.grpcPort }}
+{{- end }}
+
+Attach an ext_authz policy (agentgateway AgentgatewayPolicy, Istio AuthorizationPolicy,
+or Envoy Gateway SecurityPolicy) at the Gateway level pointing to the gRPC port ({{ .Values.service.grpcPort }}).

@@ -1,0 +1,96 @@
+# Default values for gateway-authz.
+
+nameOverride: ""
+fullnameOverride: ""
+
+crds:
+  # Install the auth.scclabs.dev/v1alpha1 HTTPAccessPolicy CRD with the chart.
+  install: true
+  # Annotate CRDs with helm.sh/resource-policy: keep so helm uninstall preserves tenant policies.
+  keep: true
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/scclabs/gateway-authz
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+podAnnotations: {}
+podLabels: {}
+
+nodeSelector: {}
+tolerations: []
+
+# Defaults to preferred hostname podAntiAffinity when empty.
+affinity: {}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+service:
+  type: ClusterIP
+  httpPort: 8080
+  grpcPort: 9001
+  annotations: {}
+
+ports:
+  http: 8080
+  grpc: 9001
+  health: 8081
+
+# Runtime configuration flags passed to gateway-authz.
+config:
+  # Enable Envoy gRPC ext_authz v3 listener (recommended so strip-authorization removes auth headers upstream).
+  grpcEnabled: true
+  # WWW-Authenticate Basic realm.
+  realm: "Gateway"
+  # Kubernetes informer resync period.
+  resyncPeriod: "10m"
+  # Optional list of "<namespace>/<name>" Gateways to filter route spec.parentRefs.
+  gatewayRefs: []
+  # Policy for hosts not matching any route: "deny" (fail-closed default) or "allow".
+  unknownHostPolicy: "deny"
+  # Trust X-Forwarded-Host over :authority/Host (enable only when the gateway overwrites it).
+  trustXForwardedHost: false
+  # Optional list of gateway-authz's own service hostnames to allow X-Forwarded-Host fallback when Host matches.
+  ownHosts: []
+  # Optional gateway-overwritten client IP header for HTTP ext_authz (e.g. "X-Client-IP").
+  trustedClientIPHeader: ""
+  # Trust X-Envoy-External-Address for client IP extraction (enable only behind Envoy with use_remote_address).
+  trustXEnvoyExternalAddress: false
+  # Number of trusted hops to strip right-to-left in X-Forwarded-For for HTTP ext_authz (0 disables XFF).
+  xffNumTrustedHops: 1
+  # Prefer X-Forwarded-For over gRPC AttributeContext.Source.Address.
+  grpcTrustXFF: false
+  # Label selector restricting which Secrets are watched and cached.
+  secretLabelSelector: "auth.scclabs.dev/credentials=true"
+  # Max concurrent bcrypt verifications (0 defaults to max(4, 2*NumCPU)).
+  maxConcurrentBcrypt: 0
+  # Grace delay after flipping /readyz to 503 on SIGTERM before closing listeners.
+  shutdownDelay: "2s"
+
+# Extra CLI flags appended verbatim to the container args.
+extraArgs: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+terminationGracePeriodSeconds: 15
