@@ -53,13 +53,19 @@ spec:
                   default: false
                 targetRouteNames:
                   type: array
-                  description: Restricts this policy to specific HTTPRoute/GRPCRoute names in this namespace. Empty (with empty targetServiceNames) applies to the entire namespace.
+                  description: Restricts this policy to specific HTTPRoute/GRPCRoute names in this namespace. Empty (with empty targetServiceNames and targetInferencePoolNames) applies to the entire namespace.
                   items:
                     type: string
                     minLength: 1
                 targetServiceNames:
                   type: array
                   description: Restricts this policy to routes targeting specific backend Service names in this namespace.
+                  items:
+                    type: string
+                    minLength: 1
+                targetInferencePoolNames:
+                  type: array
+                  description: Restricts this policy to routes targeting specific GAIE InferencePool (inference.networking.k8s.io) names in this namespace.
                   items:
                     type: string
                     minLength: 1

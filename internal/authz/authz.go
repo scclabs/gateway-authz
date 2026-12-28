@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net"
@@ -30,6 +31,9 @@ const (
 
 	ModeBasic  = "basic"
 	ModeBearer = "bearer"
+
+	inferencePoolGroup = "inference.networking.k8s.io"
+	bearerSHA256Prefix = "sha256:"
 
 	AccessModeAllowList = "AllowList"
 	AccessModeDenyOnly  = "DenyOnly"
@@ -108,17 +112,18 @@ type StoreOptions struct {
 
 // RoutePolicy holds the parsed authentication policy for one HTTPRoute/GRPCRoute.
 type RoutePolicy struct {
-	Kind               string
-	Namespace          string
-	Name               string
-	Hostnames          []string
-	BackendServices    []string
-	Mode               string
-	SecretName         string
-	StripAuthorization bool
-	Accepted           bool
-	Rejected           bool
-	CreationTimestamp  time.Time
+	Kind                  string
+	Namespace             string
+	Name                  string
+	Hostnames             []string
+	BackendServices       []string
+	BackendInferencePools []string
+	Mode                  string
+	SecretName            string
+	StripAuthorization    bool
+	Accepted              bool
+	Rejected              bool
+	CreationTimestamp     time.Time
 }
 
 // CIDRRule is a parsed IPv4/IPv6 CIDR entry with an optional expiry timestamp.
@@ -133,22 +138,23 @@ func (r CIDRRule) activeAt(now time.Time) bool {
 
 // AccessPolicy holds a parsed HTTPAccessPolicy for IP CIDR access control.
 type AccessPolicy struct {
-	Namespace          string
-	Name               string
-	Mode               string // AllowList (default) or DenyOnly
-	Disabled           bool
-	DenyAll            bool // true if any CIDR/expiresAt/mode failed to parse (fail-closed)
-	TargetRouteNames   []string
-	TargetServiceNames []string
-	AllowedCIDRs       []CIDRRule
-	DeniedCIDRs        []CIDRRule
+	Namespace                string
+	Name                     string
+	Mode                     string // AllowList (default) or DenyOnly
+	Disabled                 bool
+	DenyAll                  bool // true if any CIDR/expiresAt/mode failed to parse (fail-closed)
+	TargetRouteNames         []string
+	TargetServiceNames       []string
+	TargetInferencePoolNames []string
+	AllowedCIDRs             []CIDRRule
+	DeniedCIDRs              []CIDRRule
 }
 
 func (p AccessPolicy) matchesRoute(pol RoutePolicy) bool {
 	if p.Disabled {
 		return false
 	}
-	if len(p.TargetRouteNames) == 0 && len(p.TargetServiceNames) == 0 {
+	if len(p.TargetRouteNames) == 0 && len(p.TargetServiceNames) == 0 && len(p.TargetInferencePoolNames) == 0 {
 		return true
 	}
 	if slices.Contains(p.TargetRouteNames, pol.Name) {
@@ -156,6 +162,11 @@ func (p AccessPolicy) matchesRoute(pol RoutePolicy) bool {
 	}
 	for _, svc := range pol.BackendServices {
 		if slices.Contains(p.TargetServiceNames, svc) {
+			return true
+		}
+	}
+	for _, pool := range pol.BackendInferencePools {
+		if slices.Contains(p.TargetInferencePoolNames, pool) {
 			return true
 		}
 	}
@@ -175,8 +186,13 @@ type basicEntry struct {
 }
 
 type bearerEntry struct {
-	keyID string
-	token []byte
+	keyID     string
+	tokenHash [32]byte
+	expiresAt *time.Time
+}
+
+func (e bearerEntry) activeAt(now time.Time) bool {
+	return e.expiresAt == nil || now.Before(*e.expiresAt)
 }
 
 type basicCacheKey struct {
@@ -281,17 +297,18 @@ func (s *Store) UpsertRoute(u *unstructured.Unstructured) {
 	accepted, rejected := extractRouteAcceptance(u, ns, s.gatewayRefs)
 
 	pol := RoutePolicy{
-		Kind:               kind,
-		Namespace:          ns,
-		Name:               name,
-		Hostnames:          hosts,
-		BackendServices:    extractBackendServices(u),
-		Mode:               mode,
-		SecretName:         secretName,
-		StripAuthorization: strip,
-		Accepted:           accepted,
-		Rejected:           rejected,
-		CreationTimestamp:  u.GetCreationTimestamp().Time,
+		Kind:                  kind,
+		Namespace:             ns,
+		Name:                  name,
+		Hostnames:             hosts,
+		BackendServices:       extractBackendServices(u),
+		BackendInferencePools: extractBackendInferencePools(u),
+		Mode:                  mode,
+		SecretName:            secretName,
+		StripAuthorization:    strip,
+		Accepted:              accepted,
+		Rejected:              rejected,
+		CreationTimestamp:     u.GetCreationTimestamp().Time,
 	}
 
 	s.mu.Lock()
@@ -576,6 +593,11 @@ func (s *Store) UpsertAccessPolicy(u *unstructured.Unstructured) {
 		slog.Warn("Invalid HTTPAccessPolicy targetServiceNames; failing closed", "namespace", ns, "name", name, "error", svcsErr)
 		denyAll = true
 	}
+	targetPools, poolsErr := parseNonEmptyStringSlice(u, "targetInferencePoolNames")
+	if poolsErr != nil {
+		slog.Warn("Invalid HTTPAccessPolicy targetInferencePoolNames; failing closed", "namespace", ns, "name", name, "error", poolsErr)
+		denyAll = true
+	}
 
 	allowedRules, allowedErr := parseCIDRRules(u, "allowedCIDRs")
 	deniedRules, deniedErr := parseCIDRRules(u, "deniedCIDRs")
@@ -589,15 +611,16 @@ func (s *Store) UpsertAccessPolicy(u *unstructured.Unstructured) {
 	}
 
 	pol := AccessPolicy{
-		Namespace:          ns,
-		Name:               name,
-		Mode:               mode,
-		Disabled:           disabled,
-		DenyAll:            denyAll,
-		TargetRouteNames:   targetRoutes,
-		TargetServiceNames: targetSvcs,
-		AllowedCIDRs:       allowedRules,
-		DeniedCIDRs:        deniedRules,
+		Namespace:                ns,
+		Name:                     name,
+		Mode:                     mode,
+		Disabled:                 disabled,
+		DenyAll:                  denyAll,
+		TargetRouteNames:         targetRoutes,
+		TargetServiceNames:       targetSvcs,
+		TargetInferencePoolNames: targetPools,
+		AllowedCIDRs:             allowedRules,
+		DeniedCIDRs:              deniedRules,
 	}
 
 	s.mu.Lock()
@@ -961,7 +984,7 @@ func (h *Handler) Evaluate(ctx context.Context, req CheckRequest) Decision {
 		if !secretFound || req.InvalidAuthHeaders {
 			return denyBearerDecision()
 		}
-		keyID, ok := verifyBearer(req.Authorization, req.XAPIKey, creds)
+		keyID, ok := verifyBearer(req.Authorization, req.XAPIKey, creds, h.now())
 		if !ok {
 			return denyBearerDecision()
 		}
@@ -1223,7 +1246,7 @@ func verifyBasicCredentials(user, pass string, creds SecretCredentials) (string,
 	return "", false
 }
 
-func verifyBearer(authHeader, apiKeyHeader string, creds SecretCredentials) (string, bool) {
+func verifyBearer(authHeader, apiKeyHeader string, creds SecretCredentials, now time.Time) (string, bool) {
 	if len(creds.BearerKeys) == 0 {
 		return "", false
 	}
@@ -1237,14 +1260,14 @@ func verifyBearer(authHeader, apiKeyHeader string, creds SecretCredentials) (str
 	if candidate == "" {
 		return "", false
 	}
-	candBytes := []byte(candidate)
+	candHash := sha256.Sum256([]byte(candidate))
 	matched := false
 	matchedID := ""
 	for _, entry := range creds.BearerKeys {
-		if len(entry.token) == 0 {
-			continue
-		}
-		if constantTimeEqual(entry.token, candBytes) {
+		// Always execute constant-time comparison across all entries so timing
+		// does not reveal key position or expiration state.
+		hashMatch := subtle.ConstantTimeCompare(entry.tokenHash[:], candHash[:]) == 1
+		if hashMatch && entry.activeAt(now) {
 			matched = true
 			matchedID = entry.keyID
 		}
@@ -1253,6 +1276,18 @@ func verifyBearer(authHeader, apiKeyHeader string, creds SecretCredentials) (str
 }
 
 func extractBackendServices(u *unstructured.Unstructured) []string {
+	return extractBackendRefNames(u, func(group, kind string) bool {
+		return (group == "" || group == "core") && (kind == "" || kind == "Service")
+	})
+}
+
+func extractBackendInferencePools(u *unstructured.Unstructured) []string {
+	return extractBackendRefNames(u, func(group, kind string) bool {
+		return group == inferencePoolGroup && kind == "InferencePool"
+	})
+}
+
+func extractBackendRefNames(u *unstructured.Unstructured, match func(group, kind string) bool) []string {
 	routeNS := u.GetNamespace()
 	rules, _, _ := unstructured.NestedSlice(u.Object, "spec", "rules")
 	var out []string
@@ -1268,11 +1303,14 @@ func extractBackendServices(u *unstructured.Unstructured) []string {
 				continue
 			}
 			group, _, err := unstructured.NestedString(ref, "group")
-			if err != nil || (group != "" && group != "core") {
+			if err != nil {
 				continue
 			}
 			kind, _, err := unstructured.NestedString(ref, "kind")
-			if err != nil || (kind != "" && kind != "Service") {
+			if err != nil {
+				continue
+			}
+			if !match(group, kind) {
 				continue
 			}
 			refNS, _, err := unstructured.NestedString(ref, "namespace")
@@ -1401,31 +1439,132 @@ func parseSecretCredentials(data map[string][]byte) SecretCredentials {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			if id, tok, ok := strings.Cut(line, ":"); ok {
-				id = strings.TrimSpace(id)
-				tok = strings.TrimSpace(tok)
-				if id == "" || tok == "" || hasControlChars(id) {
-					continue
-				}
-				out.BearerKeys = append(out.BearerKeys, bearerEntry{keyID: id, token: []byte(tok)})
-			} else {
-				out.BearerKeys = append(out.BearerKeys, bearerEntry{keyID: "default", token: []byte(line)})
+			if entry, ok := parseBearerTokenLine(line); ok {
+				out.BearerKeys = append(out.BearerKeys, entry)
 			}
 		}
 	}
-	if tok := strings.TrimSpace(string(data["token"])); tok != "" {
-		dup := false
-		for _, existing := range out.BearerKeys {
-			if constantTimeEqual(existing.token, []byte(tok)) {
-				dup = true
-				break
+	if raw := strings.TrimSpace(string(data["token"])); raw != "" {
+		if entry, ok := parseBearerSingleToken(raw); ok {
+			dup := false
+			for _, existing := range out.BearerKeys {
+				if subtle.ConstantTimeCompare(existing.tokenHash[:], entry.tokenHash[:]) == 1 {
+					dup = true
+					break
+				}
 			}
-		}
-		if !dup {
-			out.BearerKeys = append(out.BearerKeys, bearerEntry{keyID: "default", token: []byte(tok)})
+			if !dup {
+				out.BearerKeys = append(out.BearerKeys, entry)
+			}
 		}
 	}
 	return out
+}
+
+func parseBearerTokenLine(line string) (bearerEntry, bool) {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return bearerEntry{}, false
+	}
+	expiresAt, ok := parseBearerAttributes(fields[1:])
+	if !ok {
+		return bearerEntry{}, false
+	}
+
+	credPart := fields[0]
+	keyID := "default"
+	tokenSpec := credPart
+	if !strings.HasPrefix(credPart, bearerSHA256Prefix) {
+		if id, rest, hasColon := strings.Cut(credPart, ":"); hasColon {
+			id = strings.TrimSpace(id)
+			rest = strings.TrimSpace(rest)
+			if id == "" || rest == "" || hasControlChars(id) {
+				return bearerEntry{}, false
+			}
+			keyID = id
+			tokenSpec = rest
+		}
+	}
+
+	digest, ok := parseBearerTokenDigest(tokenSpec)
+	if !ok {
+		return bearerEntry{}, false
+	}
+	return bearerEntry{
+		keyID:     keyID,
+		tokenHash: digest,
+		expiresAt: expiresAt,
+	}, true
+}
+
+func parseBearerSingleToken(raw string) (bearerEntry, bool) {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return bearerEntry{}, false
+	}
+	expiresAt, ok := parseBearerAttributes(fields[1:])
+	if !ok {
+		return bearerEntry{}, false
+	}
+	digest, ok := parseBearerTokenDigest(fields[0])
+	if !ok {
+		return bearerEntry{}, false
+	}
+	return bearerEntry{
+		keyID:     "default",
+		tokenHash: digest,
+		expiresAt: expiresAt,
+	}, true
+}
+
+func parseBearerAttributes(attrs []string) (*time.Time, bool) {
+	var expiresAt *time.Time
+	for _, attr := range attrs {
+		k, v, ok := strings.Cut(attr, "=")
+		if !ok || strings.TrimSpace(v) == "" {
+			slog.Warn("Invalid bearer token attribute; skipping entry", "attribute", attr)
+			return nil, false
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "expires", "expiresat":
+			if expiresAt != nil {
+				slog.Warn("Duplicate bearer token expiration attribute; skipping entry")
+				return nil, false
+			}
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+			if err != nil {
+				slog.Warn("Invalid bearer token expiration timestamp; skipping entry", "value", v, "error", err)
+				return nil, false
+			}
+			expiresAt = &t
+		default:
+			slog.Warn("Unknown bearer token attribute; skipping entry", "key", k)
+			return nil, false
+		}
+	}
+	return expiresAt, true
+}
+
+func parseBearerTokenDigest(tokenSpec string) ([32]byte, bool) {
+	if tokenSpec == "" {
+		return [32]byte{}, false
+	}
+	if strings.HasPrefix(tokenSpec, bearerSHA256Prefix) {
+		hexPart := tokenSpec[len(bearerSHA256Prefix):]
+		if len(hexPart) != 64 {
+			slog.Warn("Invalid sha256 bearer token length; skipping entry", "length", len(hexPart))
+			return [32]byte{}, false
+		}
+		decoded, err := hex.DecodeString(hexPart)
+		if err != nil || len(decoded) != 32 {
+			slog.Warn("Invalid sha256 bearer token hex; skipping entry", "error", err)
+			return [32]byte{}, false
+		}
+		var out [32]byte
+		copy(out[:], decoded)
+		return out, true
+	}
+	return sha256.Sum256([]byte(tokenSpec)), true
 }
 
 func hasControlChars(s string) bool {

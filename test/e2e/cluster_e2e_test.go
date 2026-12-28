@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -813,6 +814,7 @@ func TestClusterE2E_SecurityConflictsAndCRDValidation(t *testing.T) {
 	// 4. CRD OpenAPI schema validation rejects invalid HTTPAccessPolicy manifests at API server.
 	invalidPolicies := []map[string]any{
 		accessPolicyObj(victimNS, "bad-empty-route", map[string]any{"targetRouteNames": []any{""}}),
+		accessPolicyObj(victimNS, "bad-empty-pool", map[string]any{"targetInferencePoolNames": []any{""}}),
 		accessPolicyObj(victimNS, "bad-mode", map[string]any{"mode": "AllowAll"}),
 		accessPolicyObj(victimNS, "bad-empty-cidr", map[string]any{"allowedCIDRs": []any{map[string]any{"cidr": ""}}}),
 	}
@@ -1000,5 +1002,79 @@ func TestClusterE2E_FaultCleanupAndOrphanReaper(t *testing.T) {
 	}
 	if len(rem.Items) != 0 {
 		t.Fatalf("expected 0 orphan e2e namespaces remaining, got %d", len(rem.Items))
+	}
+}
+
+// TestClusterE2E_HashedBearerTokensAndExpiry verifies SHA-256 hashed Bearer tokens
+// (without plaintext secrets in Kubernetes) and per-key RFC3339 expiration end-to-end
+// on bz1-dev1 against live agentgateway + gateway-authz.
+func TestClusterE2E_HashedBearerTokensAndExpiry(t *testing.T) {
+	c := newClusterEnv(t)
+	ns := c.createTestNamespace(t, "gateway-authz-e2e-sha256")
+	c.deployEchoAndClient(t, ns)
+	id := randomSuffix(t)
+
+	activeKey := "sk-e2e-active-" + id
+	expiredKey := "sk-e2e-expired-" + id
+	sumHex := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	futureExp := time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339)
+	pastExp := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
+
+	c.upsertSecret(t, ns, "sha256-keys", corev1.SecretTypeOpaque, true, nil, map[string]string{
+		"tokens": fmt.Sprintf(
+			"active-app:sha256:%s expires=%s\nexpired-app:sha256:%s expires=%s\n",
+			sumHex(activeKey), futureExp, sumHex(expiredKey), pastExp,
+		),
+	})
+
+	host := fmt.Sprintf("sha256-%s.%s", id, gwDomain)
+	c.upsertUnstructured(t, clusterHTTPRouteGVR, ns, clusterRoute(ns, "sha256-route", host, "echo", map[string]string{
+		authz.AnnotationMode:   authz.ModeBearer,
+		authz.AnnotationSecret: "sha256-keys",
+	}))
+
+	eventually(t, 20*time.Second, "hashed bearer route active", func() error {
+		r := c.execGatewayRequest(t, ns, host, "/v1/models", map[string]string{"Authorization": "Bearer " + activeKey})
+		if r.Status != 200 {
+			return fmt.Errorf("status=%d body=%s", r.Status, r.Body)
+		}
+		return nil
+	})
+
+	// 1. Active SHA-256 key works via both Authorization: Bearer and X-Api-Key, strips creds, sets X-Auth-Key-Id.
+	for name, hdrs := range map[string]map[string]string{
+		"bearer":    {"Authorization": "Bearer " + activeKey},
+		"x-api-key": {"X-Api-Key": activeKey},
+	} {
+		r := c.execGatewayRequest(t, ns, host, "/v1/chat/completions", hdrs)
+		if r.Status != 200 {
+			t.Fatalf("%s auth with hashed key got %d, want 200: %s", name, r.Status, r.Body)
+		}
+		var echo struct {
+			Headers map[string]string `json:"headers"`
+		}
+		if err := json.Unmarshal([]byte(r.Body), &echo); err != nil {
+			t.Fatalf("unmarshal echo body: %v (%s)", err, r.Body)
+		}
+		if echo.Headers["x-auth-key-id"] != "active-app" {
+			t.Fatalf("%s x-auth-key-id = %q, want active-app", name, echo.Headers["x-auth-key-id"])
+		}
+		if echo.Headers["authorization"] != "" || echo.Headers["x-api-key"] != "" {
+			t.Fatalf("%s credentials leaked upstream: auth=%q x-api-key=%q", name, echo.Headers["authorization"], echo.Headers["x-api-key"])
+		}
+	}
+
+	// 2. Expired key and raw digest string are rejected with 401 OpenAI JSON error.
+	for name, tok := range map[string]string{
+		"expired":    expiredKey,
+		"raw-digest": "sha256:" + sumHex(activeKey),
+	} {
+		r := c.execGatewayRequest(t, ns, host, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok})
+		if r.Status != 401 || !strings.Contains(r.Body, "authentication_error") {
+			t.Fatalf("%s token got status=%d body=%s, want 401 authentication_error", name, r.Status, r.Body)
+		}
 	}
 }
