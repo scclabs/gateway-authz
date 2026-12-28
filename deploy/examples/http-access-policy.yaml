@@ -6,9 +6,10 @@ metadata:
 spec:
   mode: AllowList
   disabled: false
-  # Empty targetRouteNames and targetServiceNames applies to all routes in this namespace.
+  # Empty targetRouteNames, targetServiceNames, and targetInferencePoolNames applies to all routes in this namespace.
   targetRouteNames: []
   targetServiceNames: []
+  targetInferencePoolNames: []
   allowedCIDRs:
     - cidr: "203.0.113.0/24"
       comment: "office egress"

@@ -2,7 +2,9 @@ package authz
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -928,5 +930,190 @@ func TestSecurityRegressionsGRPCIPRouteGenerationAndScoping(t *testing.T) {
 	}
 	if len(badCreds.BearerKeys) != 1 || badCreds.BearerKeys[0].keyID != "good-id" {
 		t.Fatalf("BearerKeys filtering failed, got %+v", badCreds.BearerKeys)
+	}
+}
+
+func TestBearerSHA256HashedTokensAndExpiry(t *testing.T) {
+	store := NewStore()
+	route := makeRoute("team-a", "ideploy-route-llm", "llm.team-a.example.com", "team-a-llm", ModeBearer, "llm-auth")
+	store.UpsertRoute(route)
+
+	activeKey := "sk-live-active-0123456789abcdef"
+	expiredKey := "sk-live-expired-fedcba9876543210"
+	anonHashKey := "sk-anon-hashed-1122334455667788"
+	singleHashKey := "sk-single-hashed-aabbccddeeff0011"
+
+	sumHex := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	tokens := strings.Join([]string{
+		"# comment line",
+		"app-active:sha256:" + sumHex(activeKey) + " expires=2027-01-01T00:00:00Z",
+		"app-expired:sha256:" + sumHex(expiredKey) + " expiresAt=2026-12-01T00:00:00Z",
+		"sha256:" + sumHex(anonHashKey),
+		"bad-hex:sha256:not-valid-hex",
+		"bad-len:sha256:abcd",
+		"bad-exp:sk-must-not-load expires=not-a-timestamp",
+		"bad-attr:sk-must-not-load unknown=1",
+		"dup-exp:sk-must-not-load expires=2027-01-01T00:00:00Z expiresAt=2027-01-02T00:00:00Z",
+	}, "\n")
+
+	store.UpsertSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "llm-auth"},
+		Type:       corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			"tokens": []byte(tokens),
+			"token":  []byte("sha256:" + sumHex(singleHashKey) + " expires=2027-01-01T00:00:00Z"),
+		},
+	})
+
+	h := &Handler{
+		Store: store,
+		Now:   func() time.Time { return now },
+	}
+
+	// 1. Active SHA-256 hashed key succeeds via Authorization: Bearer and sets X-Auth-Key-Id.
+	dec := h.Evaluate(context.Background(), CheckRequest{
+		Host:          "llm.team-a.example.com",
+		Authorization: "Bearer " + activeKey,
+	})
+	if !dec.Allowed || dec.StatusCode != http.StatusOK {
+		t.Fatalf("active sha256 key via Bearer: allowed=%v status=%d", dec.Allowed, dec.StatusCode)
+	}
+	if dec.HeadersToSet[HeaderAuthKeyID] != "app-active" {
+		t.Fatalf("X-Auth-Key-Id = %q, want app-active", dec.HeadersToSet[HeaderAuthKeyID])
+	}
+	if !slices.Contains(dec.HeadersToRemove, "authorization") || !slices.Contains(dec.HeadersToRemove, "x-api-key") {
+		t.Fatalf("expected strip-authorization default true for bearer, remove=%v", dec.HeadersToRemove)
+	}
+
+	// 2. Active SHA-256 hashed key succeeds via X-Api-Key.
+	dec = h.Evaluate(context.Background(), CheckRequest{
+		Host:    "llm.team-a.example.com",
+		XAPIKey: activeKey,
+	})
+	if !dec.Allowed || dec.HeadersToSet[HeaderAuthKeyID] != "app-active" {
+		t.Fatalf("active sha256 key via X-Api-Key failed: %+v", dec)
+	}
+
+	// 3. Anonymous sha256:<hex> key in tokens and single token field both work with keyID=default.
+	for _, k := range []string{anonHashKey, singleHashKey} {
+		dec = h.Evaluate(context.Background(), CheckRequest{
+			Host:          "llm.team-a.example.com",
+			Authorization: "Bearer " + k,
+		})
+		if !dec.Allowed || dec.HeadersToSet[HeaderAuthKeyID] != "default" {
+			t.Fatalf("hashed default key failed: %+v", dec)
+		}
+	}
+
+	// 4. Expired key is rejected with OpenAI-compatible 401 JSON.
+	dec = h.Evaluate(context.Background(), CheckRequest{
+		Host:          "llm.team-a.example.com",
+		Authorization: "Bearer " + expiredKey,
+	})
+	if dec.Allowed || dec.StatusCode != http.StatusUnauthorized || !strings.Contains(dec.JSONBody, "authentication_error") {
+		t.Fatalf("expired key got %+v, want 401 authentication_error", dec)
+	}
+
+	// 5. Malformed sha256 / attribute lines NEVER fall back to literal plaintext matching.
+	for _, forbidden := range []string{
+		"sha256:not-valid-hex",
+		"sha256:abcd",
+		"sk-must-not-load",
+		"sha256:" + sumHex(activeKey), // Passing the stored digest string itself must NOT authenticate!
+	} {
+		dec = h.Evaluate(context.Background(), CheckRequest{
+			Host:          "llm.team-a.example.com",
+			Authorization: "Bearer " + forbidden,
+		})
+		if dec.Allowed || dec.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("forbidden token %q unexpectedly allowed: %+v", forbidden, dec)
+		}
+	}
+
+	// 6. Advancing clock past activeKey's expiresAt immediately rejects it.
+	now = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	dec = h.Evaluate(context.Background(), CheckRequest{
+		Host:          "llm.team-a.example.com",
+		Authorization: "Bearer " + activeKey,
+	})
+	if dec.Allowed || dec.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("key at exact expiresAt boundary should be expired: %+v", dec)
+	}
+}
+
+func TestHTTPAccessPolicyTargetInferencePoolNames(t *testing.T) {
+	store := NewStore()
+
+	makePoolRoute := func(ns, name, host, poolNS, poolName string) *unstructured.Unstructured {
+		backendRef := map[string]any{
+			"group": "inference.networking.k8s.io",
+			"kind":  "InferencePool",
+			"name":  poolName,
+			"port":  int64(8000),
+		}
+		if poolNS != "" {
+			backendRef["namespace"] = poolNS
+		}
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1",
+				"kind":       "HTTPRoute",
+				"metadata": map[string]any{
+					"name":      name,
+					"namespace": ns,
+				},
+				"spec": map[string]any{
+					"hostnames": []any{host},
+					"rules": []any{
+						map[string]any{"backendRefs": []any{backendRef}},
+					},
+				},
+			},
+		}
+	}
+
+	store.UpsertRoute(makePoolRoute("team-a", "ideploy-route-qwen", "qwen.team-a.example.com", "team-a", "ipool-qwen"))
+	store.UpsertRoute(makePoolRoute("team-a", "ideploy-route-other", "other.team-a.example.com", "team-a", "ipool-other"))
+	store.UpsertRoute(makePoolRoute("team-a", "ideploy-route-cross", "cross.team-a.example.com", "team-b", "ipool-qwen"))
+
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "pool-allowlist", map[string]any{
+		"mode":                     "AllowList",
+		"targetInferencePoolNames": []any{"ipool-qwen"},
+		"allowedCIDRs":             []any{map[string]any{"cidr": "203.0.113.0/24"}},
+	}))
+
+	h := &Handler{Store: store}
+
+	// 1. Matching same-namespace InferencePool route enforces AllowList.
+	if dec := h.Evaluate(context.Background(), CheckRequest{Host: "qwen.team-a.example.com", SourcePeerIP: "198.51.100.5"}); dec.Allowed || dec.StatusCode != http.StatusForbidden {
+		t.Fatalf("blocked IP on matching InferencePool got %+v, want 403", dec)
+	}
+	if dec := h.Evaluate(context.Background(), CheckRequest{Host: "qwen.team-a.example.com", SourcePeerIP: "203.0.113.10"}); !dec.Allowed {
+		t.Fatalf("allowed IP on matching InferencePool got %+v, want 200", dec)
+	}
+
+	// 2. Non-matching InferencePool in same namespace is unaffected (policy is NOT namespace-wide).
+	if dec := h.Evaluate(context.Background(), CheckRequest{Host: "other.team-a.example.com", SourcePeerIP: "198.51.100.5"}); !dec.Allowed {
+		t.Fatalf("non-matching InferencePool route unexpectedly blocked: %+v", dec)
+	}
+
+	// 3. Cross-namespace InferencePool backendRef must NOT match local targetInferencePoolNames.
+	if dec := h.Evaluate(context.Background(), CheckRequest{Host: "cross.team-a.example.com", SourcePeerIP: "198.51.100.5"}); !dec.Allowed {
+		t.Fatalf("cross-namespace InferencePool unexpectedly matched local policy: %+v", dec)
+	}
+
+	// 4. Malformed empty targetInferencePoolNames entry fails closed (DenyAll).
+	store.UpsertAccessPolicy(makeAccessPolicy("team-a", "bad-pool-target", map[string]any{
+		"mode":                     "AllowList",
+		"targetInferencePoolNames": []any{"ipool-qwen", ""},
+		"allowedCIDRs":             []any{map[string]any{"cidr": "0.0.0.0/0"}},
+	}))
+	if dec := h.Evaluate(context.Background(), CheckRequest{Host: "qwen.team-a.example.com", SourcePeerIP: "203.0.113.10"}); dec.Allowed || dec.StatusCode != http.StatusForbidden {
+		t.Fatalf("malformed targetInferencePoolNames must fail closed: %+v", dec)
 	}
 }

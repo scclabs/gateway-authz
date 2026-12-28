@@ -39,7 +39,11 @@ Raw manifests are also available under `deploy/crds/auth.scclabs.dev_httpaccessp
 Secrets watched by default must be `Opaque` and carry label `auth.scclabs.dev/credentials=true` (configurable via `--secret-label-selector`):
 
 - **`basic`**: `htpasswd` (bcrypt lines `user:$2a$...`) or `username` + `password` keys.
-- **`bearer`**: `tokens` (multiline `key-id:token` or `token`, supports multi-key rotation) or `token` key. Accepts both `Authorization: Bearer <token>` and `X-Api-Key: <token>`.
+- **`bearer`**: `tokens` (multiline entries supporting `key-id:token`, `key-id:sha256:<64-hex>`, `sha256:<64-hex>`, or bare `token`, plus optional space-separated `expires=<RFC3339>` / `expiresAt=<RFC3339>` per-key expiry) or `token` key. Accepts both `Authorization: Bearer <token>` and `X-Api-Key: <token>` and returns OpenAI-compatible JSON `401`/`403` errors.
+  - Generate a hashed key entry without storing plaintext in Kubernetes Secrets:
+    ```bash
+    printf 'app-web:sha256:%s expires=2027-01-01T00:00:00Z\n' "$(printf '%s' "$API_KEY" | sha256sum | awk '{print $1}')"
+    ```
 
 ## IP Access Control (`HTTPAccessPolicy`)
 
@@ -47,7 +51,7 @@ Install the CRD (`deploy/crds/auth.scclabs.dev_httpaccesspolicies.yaml`) and cre
 
 - **`mode`**: `AllowList` (default, fail-closed when empty/expired/malformed) or `DenyOnly`.
 - **`allowedCIDRs` / `deniedCIDRs`**: IPv4/IPv6 CIDR entries with optional `comment` and `expiresAt` (RFC 3339). `deniedCIDRs` always takes precedence over `allowedCIDRs`.
-- **`targetRouteNames` / `targetServiceNames`**: optionally scope the policy to specific routes or same-namespace core backend `Service` names; omit both to apply namespace-wide.
+- **`targetRouteNames` / `targetServiceNames` / `targetInferencePoolNames`**: optionally scope the policy to specific routes, same-namespace core `Service` backends, or same-namespace GAIE `InferencePool` (`inference.networking.k8s.io`) backends; omit all three to apply namespace-wide.
 - **`disabled`**: temporarily suspend a policy without deleting it.
 
 ## Key Runtime Flags
